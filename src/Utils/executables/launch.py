@@ -31,6 +31,7 @@ import os
 import shlex
 import shutil
 import signal
+import time
 import subprocess
 import threading
 import re
@@ -417,13 +418,26 @@ def _read_launch_mode_data(game) -> dict:
         return {}
 
 
+_launch_settings_locks = threading.local()
+
+
 @contextmanager
 def launch_settings_file_lock(path: Path):
     from Utils.operations import acquire_resource_operation
 
     resource = f"launch-settings:{path.expanduser().resolve(strict=False)}"
-    with acquire_resource_operation(resource, "launch.settings.write"):
+    held = getattr(_launch_settings_locks, "held", None)
+    if held is None:
+        held = _launch_settings_locks.held = set()
+    if resource in held:
         yield
+        return
+    with acquire_resource_operation(resource, "launch.settings.write"):
+        held.add(resource)
+        try:
+            yield
+        finally:
+            held.remove(resource)
 
 
 @contextmanager
@@ -1381,7 +1395,7 @@ def _prepare_native_game_launch(game, exe_path: Path, env: dict,
     except ValueError as exc:
         reason = f"invalid launch arguments: {exc}"
         log_fn(f"Play: {reason}")
-        launch_report.mark_failed(launch_report.actionable(reason))
+        launch_report.mark_failed(launch_report.actionable(reason), step="invalid_launch_arguments", error=exc)
         return None
 
     try:
@@ -1406,7 +1420,7 @@ def _prepare_native_game_launch(game, exe_path: Path, env: dict,
     if not command:
         reason = "launch options produced no command"
         log_fn(f"Play: {reason}.")
-        launch_report.mark_failed(launch_report.actionable(reason))
+        launch_report.mark_failed(launch_report.actionable(reason), step="empty_launch_command")
         return None
     command = apply_wayland_launch_setting(
         game, env, command, native=True, exe_path=exe_path, log_fn=log_fn)
@@ -1431,7 +1445,7 @@ def _prepare_native_game_launch(game, exe_path: Path, env: dict,
         command = wrap_command(command, env, log_fn=log_fn)
     except (OSError, RuntimeError) as exc:
         log_fn(f"Play: {exc}")
-        launch_report.mark_failed(launch_report.actionable(str(exc)))
+        launch_report.mark_failed(launch_report.actionable(str(exc)), step="prepare_native_runtime", error=exc)
         return None
 
     if (is_steam_install and steam_id
@@ -1443,7 +1457,7 @@ def _prepare_native_game_launch(game, exe_path: Path, env: dict,
                 "not become ready. Start/sign in to Steam and try again."
             )
             log_fn(f"Play: refusing to launch - {reason}")
-            launch_report.mark_failed(launch_report.actionable(reason))
+            launch_report.mark_failed(launch_report.actionable(reason), step="steam_client_unavailable")
             return None
     return env, command
 
@@ -1464,7 +1478,7 @@ def _require_direct_steam_client(game, log_fn=_noop_log) -> bool:
         "press Play again."
     )
     log_fn(f"Play: refusing to launch - {reason}")
-    launch_report.mark_failed(launch_report.actionable(reason))
+    launch_report.mark_failed(launch_report.actionable(reason), step="steam_client_unavailable")
     return False
 
 
@@ -1643,6 +1657,7 @@ def launch_via_bottles(program_ids: list, log_fn=_noop_log,
     if program is None:
         log_fn("Play: game not found in Bottles library.")
         return False
+    launch_report.set_route("bottles")
     log_fn(f"Play: launching via Bottles ({program.bottle}: {program.name}) ...")
     game_process.arm_external(process_markers or (), "Bottles")
     candidates = bottles_launch_commands(program)
@@ -1651,7 +1666,7 @@ def launch_via_bottles(program_ids: list, log_fn=_noop_log,
         if idx >= len(candidates):
             msg = "Play error: could not reach Bottles (no working launcher)."
             log_fn(msg)
-            launch_report.mark_failed(msg)
+            launch_report.mark_failed(msg, step="launcher_handoff_failed")
             return
         spawn_watched(candidates[idx], f"Play Bottles: {program.name}", log_fn,
                       on_fail=lambda: _try(idx + 1), log_success=True)
@@ -1687,8 +1702,8 @@ def spawn_process_watched(cmd: list, *, env: "dict | None" = None,
     ``tempfile.TemporaryFile`` is an anonymous O_TMPFILE fd and triggers the
     same Wine bug. Verified against the GE-Proton10-33 coredumps.
     """
+    from concurrent.futures import Future
     import tempfile
-    import threading
     import time
 
     errfile = None
@@ -1720,33 +1735,29 @@ def spawn_process_watched(cmd: list, *, env: "dict | None" = None,
     # command actually inspected.
     from Utils.environment.xdg import strip_sandbox_display_env
     env = strip_sandbox_display_env(cmd, env)
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            env=env,
-            cwd=str(cwd) if cwd is not None else None,
-            stdin=subprocess.DEVNULL,
-            stdout=(errfile if launch_logs.active() and errfile is not None
-                    else subprocess.DEVNULL),
-            stderr=errfile if errfile is not None else subprocess.DEVNULL,
-            start_new_session=True,
-        )
-    except Exception as e:
-        if errfile is not None:
-            errfile.close()
-        log_fn(f"{label} error: {e}")
-        launch_report.mark_failed(f"{label} could not be started - {e}")
-        return
-    log_fn(f"{label}: started (pid {proc.pid})")
-    # Captured here: _watch runs on its own thread, where the thread-local
-    # binding no longer applies.
+    stdout = errfile if launch_logs.active() and errfile is not None else subprocess.DEVNULL
     rep = launch_report.current()
-    started = time.monotonic()
-    if rep is not None:
-        rep.mark_spawned()
-    game_process.attach_process(proc)
+    spawned: Future[subprocess.Popen] = Future()
+    registered = threading.Event()
 
-    def _watch() -> None:
+    def _spawn_and_watch() -> None:
+        # Bubblewrap's --die-with-parent tracks the spawning thread on Linux.
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                env=env,
+                cwd=str(cwd) if cwd is not None else None,
+                stdin=subprocess.DEVNULL,
+                stdout=stdout,
+                stderr=errfile if errfile is not None else subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except BaseException as exc:
+            spawned.set_exception(exc)
+            return
+        started = time.monotonic()
+        spawned.set_result(proc)
+        registered.wait()
         rc = proc.wait()
         # Read stderr BEFORE reporting the exit: a launcher that refuses to
         # start (me3 with no matching Proton, say) explains itself there, and
@@ -1788,7 +1799,23 @@ def spawn_process_watched(cmd: list, *, env: "dict | None" = None,
             if line.strip():
                 log_fn(f"{label}:   {line}")
 
-    threading.Thread(target=_watch, daemon=True).start()
+    try:
+        try:
+            threading.Thread(target=_spawn_and_watch, daemon=True).start()
+            proc = spawned.result()
+        except Exception as e:
+            if errfile is not None:
+                errfile.close()
+            log_fn(f"{label} error: {e}")
+            launch_report.mark_failed(f"{label} could not be started - {e}",
+                                      step="spawn_process", error=e)
+            return
+        log_fn(f"{label}: started (pid {proc.pid})")
+        if rep is not None:
+            rep.mark_spawned()
+        game_process.attach_process(proc)
+    finally:
+        registered.set()
 
 
 def launch_via_steam(steam_id: str, log_fn=_noop_log,
@@ -1811,14 +1838,15 @@ def launch_via_steam(steam_id: str, log_fn=_noop_log,
          - best-effort: some Steam builds ignore URL args, but it's the only
          route into a Flatpak Steam (no host ``steam`` binary). xdg-open
          exits 0 once the URL is handed off, so a dropped arg can't be
-         detected - which is why it must come *after* -applaunch here,
-         reversing the argless candidate order.
+         detected - which is why it comes after -applaunch when forwarding args.
 
     A non-Steam shortcut is addressed differently: rungameid wants the 64-bit
     composite id built from the shortcut's app id, and ``-applaunch`` doesn't
     accept shortcuts at all (it only resolves real store app ids), so that
     candidate is dropped for them.
     """
+    from Utils.environment.xdg import host_env, run_host_tool
+
     in_flatpak = Path("/.flatpak-info").exists()
     have_spawn = shutil.which("flatpak-spawn") is not None
 
@@ -1836,24 +1864,30 @@ def launch_via_steam(steam_id: str, log_fn=_noop_log,
         pass
 
     def _url_candidates(target: str) -> "list[list[str]]":
-        """The steam:// routes, best first.
-
-        Host xdg-open leads: it hands the URL to whichever Steam the user
-        actually has - native, Flatpak com.valvesoftware.Steam or Snap -
-        whereas a bare ``steam`` binary only exists for a native install, so
-        it is the fallback rather than the primary.
-        """
         if in_flatpak and have_spawn:
             return [
                 ["flatpak-spawn", "--host", "xdg-open", target],
                 ["flatpak-spawn", "--host", "steam", target],
                 ["xdg-open", target],
             ]
-        return [
-            ["xdg-open", target],
-            ["steam", target],
-        ]
+        desktop = ["xdg-open", target]
+        direct = ["steam", target]
+        if not in_flatpak and shutil.which("steam", path=host_env().get("PATH")):
+            # Bypass KDE's blocking URL error while honoring other Steam handlers.
+            try:
+                handler = run_host_tool(
+                    ["xdg-mime", "query", "default", "x-scheme-handler/steam"],
+                    timeout=2,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            else:
+                if (handler.returncode == 0
+                        and handler.stdout.strip() in (b"", b"steam.desktop")):
+                    return [direct, desktop]
+        return [desktop, direct]
 
+    launch_report.set_route("steam")
     log_fn(f"Play: launching via Steam "
            f"({'non-Steam shortcut' if is_shortcut else 'app'} {steam_id}) ...")
     url = f"steam://rungameid/{run_id}"
@@ -1897,7 +1931,7 @@ def launch_via_steam(steam_id: str, log_fn=_noop_log,
         if idx >= len(candidates):
             msg = "Play error: could not reach Steam (no working launcher)."
             log_fn(msg)
-            launch_report.mark_failed(msg)
+            launch_report.mark_failed(msg, step="launcher_handoff_failed")
             return
         spawn_watched(
             candidates[idx],
@@ -1926,6 +1960,7 @@ def launch_via_heroic(heroic_app_names: list, log_fn=_noop_log,
         log_fn("Play: game not found in Heroic library.")
         return False
     store, app_name = info
+    launch_report.set_route("heroic")
     url = f"heroic://launch/{store}/{app_name}"
     log_fn(f"Play: launching via Heroic ({store}/{app_name}) ...")
     game_process.arm_external(process_markers or (), "Heroic")
@@ -1943,7 +1978,7 @@ def launch_via_heroic(heroic_app_names: list, log_fn=_noop_log,
         if idx >= len(candidates):
             msg = "Play error: could not reach Heroic (no working launcher)."
             log_fn(msg)
-            launch_report.mark_failed(msg)
+            launch_report.mark_failed(msg, step="launcher_handoff_failed")
             return
         spawn_watched(
             candidates[idx],
@@ -1976,6 +2011,7 @@ def launch_via_lutris(slugs: list, log_fn=_noop_log,
         log_fn("Play: game not found in Lutris library.")
         return False
     slug, lutris_is_flatpak = info
+    launch_report.set_route("lutris")
     url = f"lutris:rungame/{slug}"
     log_fn(f"Play: launching via Lutris ({slug}"
            f"{', flatpak' if lutris_is_flatpak else ''}) ...")
@@ -2016,7 +2052,7 @@ def launch_via_lutris(slugs: list, log_fn=_noop_log,
         if idx >= len(candidates):
             msg = "Play error: could not reach Lutris (no working launcher)."
             log_fn(msg)
-            launch_report.mark_failed(msg)
+            launch_report.mark_failed(msg, step="launcher_handoff_failed")
             return
         spawn_watched(
             candidates[idx],
@@ -2048,6 +2084,7 @@ def launch_via_faugus(gameids: list, log_fn=_noop_log) -> bool:
         log_fn("Play: game not found in Faugus library.")
         return False
     gameid, faugus_is_flatpak = info
+    launch_report.set_route("faugus")
     log_fn(f"Play: launching via Faugus ({gameid}"
            f"{', flatpak' if faugus_is_flatpak else ''}) ...")
     # Mirrors Faugus's own scoped kill_by_faugusid implementation. Every
@@ -2074,7 +2111,7 @@ def launch_via_faugus(gameids: list, log_fn=_noop_log) -> bool:
         if idx >= len(candidates):
             msg = "Play error: could not reach Faugus (no working launcher)."
             log_fn(msg)
-            launch_report.mark_failed(msg)
+            launch_report.mark_failed(msg, step="launcher_handoff_failed")
             return
         spawn_watched(
             candidates[idx],
@@ -2644,10 +2681,10 @@ def _register_live_tool(proc, label: str, proton_script, compat_data,
     return token
 
 
-def _forget_live_tool(token: int) -> None:
-    """Drop a registry entry - the tool exited on its own, as most do."""
+def _forget_live_tool(token: int) -> bool:
     with _live_tools_lock:
-        _live_tools.pop(token, None)
+        entry = _live_tools.pop(token, None)
+        return entry is None or entry.get("stopping", False)
 
 
 def live_tool_labels(owner=None) -> "list[str]":
@@ -2710,6 +2747,10 @@ def reap_live_tools(owner=None, log_fn=None, timeout: float = 4.0, *,
             _forget_live_tool(token)
             continue
 
+        with _live_tools_lock:
+            live = _live_tools.get(token)
+            if live is not None:
+                live["stopping"] = True
         _log(f"{label}: still running - terminating")
         _kill_process_group(proc, signal.SIGTERM)
         try:
@@ -3130,6 +3171,7 @@ def run_tool_logged(
     cmd = wrap_tool_command(game, cmd, env, log_fn=log_fn, label=label,
                             cwd=tool_cwd)
 
+    started = time.monotonic()
     try:
         proc = subprocess.Popen(
             cmd,
@@ -3145,6 +3187,7 @@ def run_tool_logged(
         )
     except OSError as exc:
         log_fn(f"{label}: failed to launch - {exc}")
+        launch_report.wizard_failure(owner, "proton", error=exc)
         raise
 
     # Registered for the whole blocking read below: this loop is exactly where
@@ -3166,7 +3209,9 @@ def run_tool_logged(
                     log_fn(f"{label}: {line}")
             rc = proc.wait()
     finally:
-        _forget_live_tool(token)
+        stopped = _forget_live_tool(token)
+    if not stopped:
+        launch_report.wizard_failure(owner, "proton", started=started, status=rc)
     if rc != 0:
         log_fn(f"{label}: exited with code {rc}")
     return rc
@@ -3223,6 +3268,7 @@ WINEPREFIX + Proton's bin on PATH, ``wine start.exe <exe>``), with only two
         wine_bin = Path(found) / "wine" if found else None
     if wine_bin is None or not wine_bin.is_file():
         log_fn(f"{label}: no bare wine binary found for {script.parent.name}.")
+        launch_report.wizard_failure(owner, "wine")
         return 1
     bin_dir = wine_bin.parent
 
@@ -3277,11 +3323,12 @@ WINEPREFIX + Proton's bin on PATH, ``wine start.exe <exe>``), with only two
         )
     except OSError as exc:
         log_fn(f"{label}: failed to launch - {exc}")
-        launch_report.mark_failed(f"{label}: failed to launch - {exc}")
+        launch_report.mark_failed(f"{label}: failed to launch - {exc}", step="spawn_process", error=exc)
+        if launch_report.current() is None:
+            launch_report.wizard_failure(owner, "wine", error=exc)
         raise
-    import time as _time
     rep = launch_report.current()
-    started = _time.monotonic()
+    started = time.monotonic()
     if rep is not None:
         rep.mark_spawned()
     game_process.attach_process(proc)
@@ -3299,8 +3346,10 @@ WINEPREFIX + Proton's bin on PATH, ``wine start.exe <exe>``), with only two
                     log_fn(f"{label}: {line}")
             rc = proc.wait()
     finally:
-        _forget_live_tool(token)
+        stopped = _forget_live_tool(token)
     launch_report.mark_exit(rep, started, rc, label)
+    if rep is None and not stopped:
+        launch_report.wizard_failure(owner, "wine", started=started, status=rc)
     if rc != 0:
         log_fn(f"{label}: exited with code {rc}")
     return rc
@@ -3367,12 +3416,13 @@ def launch_game(game, log_fn=_noop_log) -> None:
     # provide that parent process, so VFS handlers deliberately use the same
     # direct Proton resolver as a game-like Run entry.
     if getattr(game, "vfs_launch_enabled", False):
+        launch_report.set_route("vfs")
         try:
             exe_path = game.get_vfs_launch_exe()
         except Exception as exc:
             reason = f"could not resolve the VFS launch executable: {exc}"
             log_fn(f"Play: refusing to launch - {reason}")
-            launch_report.mark_failed(launch_report.actionable(reason))
+            launch_report.mark_failed(launch_report.actionable(reason), step="resolve_vfs_executable", error=exc)
             return
         if exe_path is None:
             reason = (
@@ -3380,10 +3430,11 @@ def launch_game(game, log_fn=_noop_log) -> None:
                 "and verify the game installation."
             )
             log_fn(f"Play: refusing to launch - {reason}")
-            launch_report.mark_failed(launch_report.actionable(reason))
+            launch_report.mark_failed(launch_report.actionable(reason), step="vfs_executable_missing")
             return
         log_fn(f"Play: launching through the profile VFS: {exe_path.name}")
         if exe_path.suffix.lower() not in (".exe", ".bat"):
+            launch_report.set_route("vfs_native")
             if not _require_direct_steam_client(game, log_fn):
                 return
             prepared = _prepare_native_game_launch(
@@ -3399,7 +3450,7 @@ def launch_game(game, log_fn=_noop_log) -> None:
             except Exception as exc:
                 reason = f"could not prepare the virtual filesystem launch: {exc}"
                 log_fn(f"Play: {reason}")
-                launch_report.mark_failed(launch_report.actionable(reason))
+                launch_report.mark_failed(launch_report.actionable(reason), step="prepare_vfs", error=exc)
                 return
             command = forward_manager_env_through_flatpak_spawn(
                 command, launch_env)
@@ -3419,6 +3470,7 @@ def launch_game(game, log_fn=_noop_log) -> None:
     native_bepinex = getattr(game, "get_native_bepinex_launch", None)
     native_launch = native_bepinex() if callable(native_bepinex) else None
     if native_launch is not None:
+        launch_report.set_route("native_bepinex")
         exe_path, launcher = native_launch
         if not _require_direct_steam_client(game, log_fn):
             return
@@ -3433,7 +3485,7 @@ def launch_game(game, log_fn=_noop_log) -> None:
         except Exception as exc:
             reason = f"could not prepare the native BepInEx launch: {exc}"
             log_fn(f"Play: {reason}")
-            launch_report.mark_failed(launch_report.actionable(reason))
+            launch_report.mark_failed(launch_report.actionable(reason), step="prepare_mod_loader", error=exc)
             return
         command = forward_manager_env_through_flatpak_spawn(
             command, launch_env)
@@ -3446,6 +3498,7 @@ def launch_game(game, log_fn=_noop_log) -> None:
 
     native_cmd = getattr(game, "get_launch_command", lambda: None)()
     if native_cmd is not None:
+        launch_report.set_route("native")
         # Launch settings' arguments/options apply to a native command too - it
         # IS the game, and those fields are the only way to pass e.g. openmw's
         # --skip-menu or a gamemoderun wrapper. Same key the dialog saves under.
@@ -3455,7 +3508,7 @@ def launch_game(game, log_fn=_noop_log) -> None:
         except ValueError as exc:
             reason = f"invalid launch arguments: {exc}"
             log_fn(f"Play: {reason}")
-            launch_report.mark_failed(launch_report.actionable(reason))
+            launch_report.mark_failed(launch_report.actionable(reason), step="invalid_launch_arguments", error=exc)
             return
         cmd = list(native_cmd) + extra_args
         launch_opts = load_launch_options(game, settings_key)
@@ -3466,7 +3519,7 @@ def launch_game(game, log_fn=_noop_log) -> None:
             if not cmd:
                 log_fn("Play: launch options produced no command.")
                 launch_report.mark_failed(launch_report.actionable(
-                    "the launch options produced no command to run."))
+                    "the launch options produced no command to run."), step="empty_launch_command")
                 return
         cmd = apply_wayland_launch_setting(
             game, env, cmd, native=True, exe_path=resolve_game_exe(game),
@@ -3484,14 +3537,14 @@ def launch_game(game, log_fn=_noop_log) -> None:
             cmd = wrap_command(cmd, env, log_fn=log_fn)
         except (OSError, RuntimeError) as exc:
             log_fn(f"Play: {exc}")
-            launch_report.mark_failed(launch_report.actionable(str(exc)))
+            launch_report.mark_failed(launch_report.actionable(str(exc)), step="prepare_native_runtime", error=exc)
             return
         # A wrapper from Launch Options (gamemoderun, mangohud) that isn't
         # installed would otherwise fail as a bare Popen error.
         if os.sep not in cmd[0] and shutil.which(cmd[0]) is None:
             reason = f"'{cmd[0]}' not found - check Launch Options."
             log_fn(f"Play error: {reason}")
-            launch_report.mark_failed(launch_report.actionable(reason))
+            launch_report.mark_failed(launch_report.actionable(reason), step="launch_command_missing")
             return
         log_fn(f"Play: launching natively: {' '.join(cmd)}")
         spawn_process_watched(cmd, env=env, label="Play (native)", log_fn=log_fn)
@@ -3502,6 +3555,7 @@ def launch_game(game, log_fn=_noop_log) -> None:
     # of the profile's save isolation - while looking like a success. Refuse
     # with the handler's own reason instead.
     if getattr(game, "native_launch_required", False):
+        launch_report.set_route("native")
         reason = ""
         try:
             reason = game.native_launch_blocked_reason() or ""
@@ -3511,10 +3565,11 @@ def launch_game(game, log_fn=_noop_log) -> None:
             "the external mod loader is not ready, and launching without it "
             "would start the game with no mods.")
         log_fn(f"Play: refusing to launch - {reason}")
-        launch_report.mark_failed(launch_report.actionable(reason))
+        launch_report.mark_failed(launch_report.actionable(reason), step="mod_loader_unavailable")
         return
 
     if entry is not None:
+        launch_report.set_route("provider")
         from amethyst_plugins.launcher_runtime import launch_entry
         launch_entry(entry, game=game, log=log_fn)
         return
@@ -3637,46 +3692,59 @@ def launch_game(game, log_fn=_noop_log) -> None:
         if steam_id:
             launch_via_steam(steam_id, log_fn, extra_args=default_args or None)
         else:
+            launch_report.set_route("steam")
             log_fn("Play: launch mode is Steam but game has no Steam ID.")
+            launch_report.mark_failed(step="launcher_mapping_missing")
         return
 
     if effective_mode == "heroic":
+        launch_report.set_route("heroic")
         if heroic_app_names:
             _note_launcher_args("Heroic")
-            launch_via_heroic(
-                heroic_app_names, log_fn,
-                process_markers=launcher_process_markers)
+            if launch_via_heroic(
+                    heroic_app_names, log_fn, process_markers=launcher_process_markers):
+                return
         else:
             log_fn("Play: launch mode is Heroic but game has no Heroic app name.")
+        launch_report.mark_failed(step="launcher_mapping_missing")
         return
 
     if effective_mode == "lutris":
+        launch_report.set_route("lutris")
         slugs = lutris_slugs_for_launch(game)
         if slugs:
             _note_launcher_args("Lutris")
-            launch_via_lutris(
-                slugs, log_fn, process_markers=launcher_process_markers)
+            if launch_via_lutris(
+                    slugs, log_fn, process_markers=launcher_process_markers):
+                return
         else:
             log_fn("Play: launch mode is Lutris but the game was not found in Lutris.")
+        launch_report.mark_failed(step="launcher_mapping_missing")
         return
 
     if effective_mode == "faugus":
+        launch_report.set_route("faugus")
         gameids = faugus_gameids_for_launch(game)
         if gameids:
             _note_launcher_args("Faugus")
-            launch_via_faugus(gameids, log_fn)
+            if launch_via_faugus(gameids, log_fn):
+                return
         else:
             log_fn("Play: launch mode is Faugus but the game was not found in Faugus.")
+        launch_report.mark_failed(step="launcher_mapping_missing")
         return
 
     if (effective_mode == "bottles" or
             (effective_mode == "auto" and _saved_launcher_id(game, "bottles_program"))):
+        launch_report.set_route("bottles")
         programs = bottles_programs_for_launch(game, force=effective_mode == "bottles")
         if programs:
             _note_launcher_args("Bottles")
-            launch_via_bottles(programs, log_fn, launcher_process_markers)
+            if launch_via_bottles(programs, log_fn, launcher_process_markers):
+                return
         else:
             log_fn("Play: launch mode is Bottles but the game was not found in Bottles.")
+        launch_report.mark_failed(step="launcher_mapping_missing")
         return
 
     if effective_mode != "none":  # "auto"
@@ -3711,6 +3779,7 @@ def launch_game(game, log_fn=_noop_log) -> None:
         log_fn("Play: no Steam/Heroic/Lutris/Faugus/Bottles route matched - launching "
                "the game executable directly.")
 
+    launch_report.set_route("direct")
     if effective_mode == "none" and not _require_direct_steam_client(
             game, log_fn):
         return
@@ -3718,11 +3787,13 @@ def launch_game(game, log_fn=_noop_log) -> None:
     exe_path = direct_play_path or resolve_game_exe(game)
     if exe_path is None:
         log_fn("Play: could not find the game's executable on disk.")
+        launch_report.mark_failed(step="executable_missing")
         return
 
     # Native Linux binary (no .exe/.bat suffix): run directly instead of
     # routing through Proton, which would fail on an ELF executable.
     if exe_path.suffix.lower() not in (".exe", ".bat"):
+        launch_report.set_route("native")
         log_fn(f"Play: launching native binary: {exe_path}")
         prepared = _prepare_native_game_launch(
             game, exe_path, host_env(), log_fn)
@@ -4030,6 +4101,10 @@ def steam_compat_mounts(game, exe_path: Path, *, cwd: Path | None = None,
             _add(Path(staging).parent)
     _add(exe_path.parent)
     _add(cwd)
+    compat_data = (env or {}).get("STEAM_COMPAT_DATA_PATH")
+    if compat_data:
+        # Proton points the driver shader caches here.
+        _add(Path(compat_data).parent.parent / "shadercache" / Path(compat_data).name)
     try:
         _add(exe_path.resolve().parent)
     except OSError:
@@ -4058,9 +4133,11 @@ def launch_exe_via_proton(
     # can intentionally resolve to another executable, notably a VFS-only
     # script extender, so its caller supplies the canonical Play-entry key.
     manager_play_launch = launch_settings_key is not None
+    launch_report.set_route("proton")
     from amethyst_plugins.launchers import selected_entry
     entry = selected_entry(game, log=log_fn)
     if entry is not None and is_game_launch_exe(game, exe_path):
+        launch_report.set_route("provider")
         from amethyst_plugins.launcher_runtime import launch_entry
         launch_entry(entry, game=game, executable=exe_path, log=log_fn)
         return
@@ -4079,7 +4156,9 @@ def launch_exe_via_proton(
         is_framework_launch_exe(game, exe_path.name)
         or bool(swapped_framework_steam_id(game, exe_path)))
     vfs_game_launch = False
-    if getattr(game, "vfs_launch_enabled", False):
+    vfs_launch = bool(getattr(game, "vfs_launch_enabled", False))
+    if vfs_launch:
+        launch_report.set_route("vfs_proton")
         try:
             selected = game.get_vfs_launch_exe()
         except Exception:
@@ -4093,7 +4172,7 @@ def launch_exe_via_proton(
         return
     if (framework_launch
             and not launch_logs.active()
-            and not getattr(game, "vfs_launch_enabled", False)
+            and not vfs_launch
             and not uses_stock_game(game)
             and launch_swapped_framework_via_steam(
                 exe_path, game, log_fn)):
@@ -4139,6 +4218,7 @@ def launch_exe_via_proton(
                     break
         if proton_script is None:
             log_fn(f"Run EXE: Proton override '{proton_override_name}' not found.")
+            launch_report.mark_failed(step="proton_override_missing")
             return
         compat_data = tool_prefix_dir(exe_path, proton_script, prefix_mode, game)
         compat_data.mkdir(parents=True, exist_ok=True)
@@ -4151,6 +4231,7 @@ def launch_exe_via_proton(
         )
         if prefix_path is None or not prefix_path.is_dir():
             log_fn("Run EXE: Proton prefix not configured for this game.")
+            launch_report.mark_failed(step="prefix_missing")
             return
 
         from Utils.launchers.bottles import is_bottles_prefix
@@ -4186,6 +4267,7 @@ def launch_exe_via_proton(
             from Utils.wine.proton import _resolve_bottles_wine_env
             proton_script, lutris_env_extra = _resolve_bottles_wine_env(prefix_path, log_fn)
             if proton_script is None:
+                launch_report.mark_failed(step="bottles_runner_missing")
                 return
             lutris_is_prefix = True
             log_fn("Run EXE: using the Bottles runtime and bottle settings.")
@@ -4236,6 +4318,7 @@ def launch_exe_via_proton(
                     )
                 else:
                     log_fn("Run EXE: no Steam ID and no installed Proton tool was found.")
+                launch_report.mark_failed(step="proton_missing")
                 return
             log_fn(
                 f"Run EXE: using fallback Proton tool {proton_script.parent.name} "
@@ -4255,6 +4338,11 @@ def launch_exe_via_proton(
             if umu_bin is None:
                 log_fn("Run EXE: umu-run not found - falling back to Proton "
                        "without the Steam Linux Runtime container.")
+
+    if lutris_env_extra is not None:
+        launch_report.set_route("vfs_wine" if vfs_launch else "wine")
+    elif umu_bin is not None:
+        launch_report.set_route("vfs_umu" if vfs_launch else "umu")
 
     # winecfg's "Show dot files", so the exe's own file dialogs can browse to
     # the manager's dot-dirs (profiles, staged mods). This resolver doesn't go
@@ -4296,6 +4384,7 @@ def launch_exe_via_proton(
         steam_root = find_steam_root_for_proton_script(proton_script)
         if steam_root is None:
             log_fn("Run EXE: could not determine Steam root for the selected Proton tool.")
+            launch_report.mark_failed(step="proton_steam_root_missing")
             return
         env["STEAM_COMPAT_DATA_PATH"] = str(compat_data)
         env["STEAM_COMPAT_CLIENT_INSTALL_PATH"] = str(steam_root)
@@ -4344,6 +4433,7 @@ def launch_exe_via_proton(
         extra_args = shlex.split(load_exe_args(game, settings_key))
     except ValueError as e:
         log_fn(f"Run EXE: invalid arguments - {e}")
+        launch_report.mark_failed(step="invalid_launch_arguments", error=e)
         return
 
     winetricks_style = load_winetricks_style(game, exe_path.name)
@@ -4357,6 +4447,7 @@ def launch_exe_via_proton(
         winetricks_style = False
 
     if winetricks_style:
+        launch_report.set_route("wine")
         # Per-exe opt-in mirrored from the wizards' Proton step: bypass the
         # Proton session and run bare `wine start.exe` against the resolved
         # prefix (see run_tool_winetricks_style). The prefix itself is still
@@ -4441,7 +4532,7 @@ def launch_exe_via_proton(
                 game, env, log_fn=log_fn, log_prefix="Run EXE")
         except (OSError, RuntimeError) as exc:
             log_fn(f"Run EXE: could not configure frame generation: {exc}")
-            launch_report.mark_failed(launch_report.actionable(str(exc)))
+            launch_report.mark_failed(launch_report.actionable(str(exc)), step="frame_generation_setup", error=exc)
             return
         apply_mangohud_launch_setting(
             game, env, log_fn=log_fn, log_prefix="Run EXE")
@@ -4459,7 +4550,7 @@ def launch_exe_via_proton(
     except Exception as exc:
         reason = f"could not prepare the game launch environment: {exc}"
         log_fn(f"Run EXE: {reason}")
-        launch_report.mark_failed(launch_report.actionable(reason))
+        launch_report.mark_failed(launch_report.actionable(reason), step="prepare_launch_environment", error=exc)
         return
     if launches_game:
         from Utils.launchers.steam_overlay import apply_steam_overlay
@@ -4523,7 +4614,7 @@ def launch_exe_via_proton(
     except Exception as exc:
         reason = f"could not prepare the game filesystem launch: {exc}"
         log_fn(f"Run EXE: {reason}")
-        launch_report.mark_failed(launch_report.actionable(reason))
+        launch_report.mark_failed(launch_report.actionable(reason), step="prepare_game_filesystem", error=exc)
         return
 
     # The Epic exchange code is a live credential - never write it to a log the
@@ -4601,6 +4692,7 @@ def launch_shell_script(sh_path: Path, game, log_fn=_noop_log) -> None:
     is the script's own folder because those scripts resolve the game
     executable relative to themselves.
     """
+    launch_report.set_route("shell")
     from Utils.environment.xdg import host_env
     env = host_env()
 
@@ -4639,7 +4731,7 @@ def launch_shell_script(sh_path: Path, game, log_fn=_noop_log) -> None:
     if os.path.exists("/.flatpak-info"):
         if not shutil.which("flatpak-spawn"):
             log_fn("Run SH error: flatpak-spawn is unavailable.")
-            launch_report.mark_failed("Flatpak host spawning is unavailable")
+            launch_report.mark_failed("Flatpak host spawning is unavailable", step="host_spawn_missing")
             return
         from Utils.flatpak.env import flatpak_forward_env_args
         forwarded_env = dict(env)
@@ -4649,7 +4741,7 @@ def launch_shell_script(sh_path: Path, game, log_fn=_noop_log) -> None:
                *flatpak_forward_env_args(forwarded_env), "/usr/bin/env", *cmd]
     elif os.sep not in launcher and shutil.which(launcher) is None:
         log_fn(f"Run SH error: '{launcher}' not found - check Launch Options.")
-        launch_report.mark_failed(f"'{launcher}' not found")
+        launch_report.mark_failed(f"'{launcher}' not found", step="launch_command_missing")
         return
 
     log_fn(f"Run SH: launching {sh_path.name} ...")
@@ -4677,6 +4769,7 @@ def launch_jar(jar_path: Path, game, log_fn=_noop_log) -> None:
                  isolated ``prefix_<Proton>/`` next to the jar.
     """
     runtime = load_jar_runtime(game, jar_path.name)
+    launch_report.set_route("java_proton" if runtime == JAR_RUNTIME_PROTON else "java_host")
     launch_opts = load_launch_options(game, jar_path.name)
     args_str = load_exe_args(game, jar_path.name)
 
@@ -4763,7 +4856,7 @@ def launch_jar(jar_path: Path, game, log_fn=_noop_log) -> None:
         )
     except Exception as e:
         log_fn(f"Run JAR error: {e}")
-        launch_report.mark_failed(f"Run JAR error: {e}")
+        launch_report.mark_failed(f"Run JAR error: {e}", step="spawn_process", error=e)
         return
     import time as _time
     rep = launch_report.current()

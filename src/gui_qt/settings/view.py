@@ -210,7 +210,7 @@ class SettingsView(ConnectionsSettingsMixin, OverlayBase):
         self._add_tab(
             self.tr("Downloads"), self._build_archives,
             self._build_downloads, self._build_extraction,
-            margins=(16, 14, 24, 18))
+            self._build_wabbajack, margins=(16, 14, 24, 18))
         self._connections_tab_index = self._tabs.count()
         self._add_tab(self.tr("Connections"), self._build_connections)
         self._add_tab(self.tr("General"), self._build_general)
@@ -1411,6 +1411,19 @@ class SettingsView(ConnectionsSettingsMixin, OverlayBase):
             help=priority_help)
         self._finish_section(g)
 
+    def _build_wabbajack(self):
+        g = self._section(self.tr("Wabbajack"))
+        self._checkbox(
+            g, self.tr("Override list resolution with screen resolution"),
+            uc.load_wabbajack_display_override,
+            uc.save_wabbajack_display_override,
+            help=self.tr("New Wabbajack installs start with the Display resolution "
+                 "override on, set to the primary screen's resolution, instead of "
+                 "keeping the resolution in the list author's game INIs and "
+                 "display-tweak files. Installations that already saved a choice "
+                 "keep it."))
+        self._finish_section(g)
+
     def _build_general(self):
         g = self._section(self.tr("General"))
         self._checkbox(
@@ -1460,6 +1473,17 @@ class SettingsView(ConnectionsSettingsMixin, OverlayBase):
                 force_fresh=True, notify_result=True))
 
         self._maybe_add_flatpak_enroll(g)
+        self._finish_section(g)
+
+        g = self._section(self.tr("Diagnostics"))
+        self._checkbox(
+            g, self.tr("Automatically send crash and critical error reports"),
+            uc.load_crash_reporting_enabled, uc.save_crash_reporting,
+            help=self.tr("Enable reporting after your next restart. Amethyst sends queued reports "
+                         "to Sentry when it reopens after a crash or critical error. "
+                         "Selected reports include system information and recent warnings and errors "
+                         "that may contain mod names and paths. "
+                         "Sentry receives your IP address when a report is sent."))
         self._finish_section(g)
 
     def _build_shortcuts(self):
@@ -1773,6 +1797,7 @@ class SettingsView(ConnectionsSettingsMixin, OverlayBase):
             "Kernel": self.tr("Kernel"),
             "Python": self.tr("Python"),
             "Qt": self.tr("Qt"),
+            "libloot": self.tr("libloot"),
             "Run mode": self.tr("Run mode"),
             "Package": self.tr("Package"),
             "Desktop": self.tr("Desktop"),

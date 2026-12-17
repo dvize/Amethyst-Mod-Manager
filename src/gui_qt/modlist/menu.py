@@ -9,6 +9,7 @@ Qt backend, and even those appear only when their Tk show-condition passes.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 # Crash-proof diagnostic prints (Flatpak stdout can raise BrokenPipeError and
@@ -340,7 +341,7 @@ def _build_mod_menu(view, model, row, entry, sel_mods, multi, act, stub, divider
                           if _has_nexus_id(view, nm) and not _is_endorsed(view, nm)]
         _abstain_multi = [nm for nm in _names
                           if _has_nexus_id(view, nm) and _is_endorsed(view, nm)]
-        _nexus_multi = [nm for nm in _names if _has_nexus_page(view, nm)]
+        nexus_pages = {nm: url for nm in _names if (url := _mod_nexus_url(view, nm))}
         _reqs_multi = [nm for nm in _names if _has_missing_reqs(view, nm)]
         # Reinstall: archive on disk OR redownloadable from Nexus/Thunderstore.
         _reinstall_multi = [nm for nm in _names
@@ -361,10 +362,16 @@ def _build_mod_menu(view, model, row, entry, sel_mods, multi, act, stub, divider
             _nexus_sub.append(
                 (_mtf("Track Mod ({0})", len(_track_multi)),
                  lambda ns=_track_multi: _track(view, ns)))
-        if _nexus_multi:
+        if nexus_pages:
             _nexus_sub.append(
-                (_mtf("Open on Nexus ({0})", len(_nexus_multi)),
-                 lambda ns=_nexus_multi: _open_on_nexus_multi(view, ns)))
+                (_mtf("Open on Nexus ({0})", len(nexus_pages)),
+                 lambda: _open_nexus_urls(_mod_nexus_url(view, nm) for nm in nexus_pages)))
+            comments_urls = list(dict.fromkeys(
+                url for page in nexus_pages.values() if (url := _nexus_comments_url(page))))
+            if comments_urls:
+                _nexus_sub.append(
+                    (_mtf("View Comments ({0})", len(comments_urls)),
+                     lambda: _open_nexus_urls(comments_urls)))
         if _nexus_sub:
             submenu(_mt("Nexus Actions"), _nexus_sub)
         updates = _update_menu_items(view, _names, True)
@@ -465,9 +472,26 @@ def _build_mod_menu(view, model, row, entry, sel_mods, multi, act, stub, divider
     if _has_id:
         _nexus_items.append(
             (_mt("Track Mod"), lambda: _track(view, [name])))
-    if _has_nexus_page(view, name):
+    nexus_page = _mod_nexus_url(view, name)
+    if nexus_page:
+        open_in_browser = getattr(view, "on_open_in_nexus_browser", None)
+        if open_in_browser is not None:
+            page = _nexus_browser_page(view, name, nexus_page)
+            if page is not None:
+                _nexus_items.append(
+                    (_mt("Open in Nexus browser"),
+                     lambda: open_in_browser(page["domain"], int(page["mod_id"]))))
         _nexus_items.append(
             (_mt("Open on Nexus"), lambda: _open_on_nexus(view, name)))
+        comments_url = _nexus_comments_url(nexus_page)
+        if comments_url:
+            _nexus_items.append(
+                (_mt("View Comments"), lambda: _open_nexus_urls([comments_url])))
+    if _staging_ok and getattr(view, "on_link_source", None) is not None:
+        _nexus_items.append(
+            (_mt("Edit source link…") if _source_link_url(view, name)
+             else _mt("Link to source…"),
+             lambda: _link_source(view, name)))
     if _nexus_items:
         submenu(_mt("Nexus Actions"), _nexus_items)
     # Thunderstore mods get their own submenu, mirroring "Nexus Actions".
@@ -1106,6 +1130,27 @@ def _set_custom_url(view, names):
         _save, initial=initial)
 
 
+def _source_link_url(view, name: str) -> str:
+    """The mod's linked source URL from the [sourceLink] marker ("" if none)."""
+    staging = getattr(view, "staging_dir", None)
+    if staging is None:
+        return ""
+    try:
+        from Utils.mods.source_link import read_source_link
+        return read_source_link(Path(staging) / name / "meta.ini").get("url", "")
+    except Exception:
+        return ""
+
+
+def _link_source(view, name: str):
+    """Open the source-link overlay for one mod (the window installs the callback)."""
+    if not _allow_file_changes(view, [name]):
+        return
+    cb = getattr(view, "on_link_source", None)
+    if cb is not None:
+        cb(name)
+
+
 def _mod_nexus_url(view, name: str) -> str:
     """The mod's Nexus page, with the game's primary as a legacy fallback."""
     staging = getattr(view, "staging_dir", None)
@@ -1135,19 +1180,42 @@ def _mod_nexus_url(view, name: str) -> str:
         return ""
 
 
-def _has_nexus_page(view, name: str) -> bool:
-    return bool(_mod_nexus_url(view, name))
+def _match_nexus_mod_page(page_url: str) -> re.Match[str] | None:
+    return re.fullmatch(
+        r"https?://(?:www\.)?nexusmods\.com/((?P<domain>[a-z0-9_-]+)/mods/"
+        r"(?P<mod_id>[1-9][0-9]*))/?(?:[?#].*)?",
+        page_url, re.IGNORECASE)
+
+
+def _nexus_browser_page(view, name: str, page_url: str) -> re.Match[str] | None:
+    meta = _read_mod_meta(view, name)
+    if meta is not None and not meta.game_domain:
+        saved = _match_nexus_mod_page(meta.nexus_url)
+        if saved is not None and (meta.mod_id <= 0 or str(meta.mod_id) == saved["mod_id"]):
+            return saved
+    return _match_nexus_mod_page(page_url)
+
+
+def _nexus_comments_url(page_url: str) -> str:
+    page = _match_nexus_mod_page(page_url)
+    return f"https://www.nexusmods.com/{page[1]}?tab=posts" if page else ""
 
 
 def _open_on_nexus(view, name: str):
-    url = _mod_nexus_url(view, name)
-    if not url:
-        return
+    _open_nexus_urls([_mod_nexus_url(view, name)])
+
+
+def _open_nexus_urls(urls):
     try:
         from Utils.environment.xdg import open_url
-        open_url(url)
     except Exception:
-        pass
+        return
+    for url in urls:
+        if url:
+            try:
+                open_url(url)
+            except Exception:
+                pass
 
 
 def _modio_url(view, name: str) -> str:
@@ -1680,21 +1748,6 @@ def _remove_notes(view, names):
         cb = getattr(view, "on_notes_changed", None)
         if cb is not None:
             cb(list(names))
-
-
-def _open_on_nexus_multi(view, names):
-    """Open each selected mod's Nexus page (skips mods without one)."""
-    try:
-        from Utils.environment.xdg import open_url
-    except Exception:
-        return
-    for nm in names:
-        url = _mod_nexus_url(view, nm)
-        if url:
-            try:
-                open_url(url)
-            except Exception:
-                pass
 
 
 def _sort_selected_alphabetically(view, model, mod_rows):
@@ -2268,6 +2321,8 @@ def _remove_mods_multi(view, model, mod_rows):
 # runtime via QCoreApplication.translate("ModListMenu", …), which lupdate
 # cannot see through - so each literal is registered here explicitly.
 _TR_MARKERS = (
+    QT_TRANSLATE_NOOP("ModListMenu", "Link to source…"),
+    QT_TRANSLATE_NOOP("ModListMenu", "Edit source link…"),
     QT_TRANSLATE_NOOP("ModListMenu", "Custom URL"),
     QT_TRANSLATE_NOOP("ModListMenu", "Open URL"),
     QT_TRANSLATE_NOOP("ModListMenu", "Set URL"),
@@ -2350,6 +2405,9 @@ _TR_MARKERS = (
     QT_TRANSLATE_NOOP("ModListMenu", "Open in NIF Viewer"),
     QT_TRANSLATE_NOOP("ModListMenu", "Open on Nexus"),
     QT_TRANSLATE_NOOP("ModListMenu", "Open on Nexus ({0})"),
+    QT_TRANSLATE_NOOP("ModListMenu", "View Comments"),
+    QT_TRANSLATE_NOOP("ModListMenu", "View Comments ({0})"),
+    QT_TRANSLATE_NOOP("ModListMenu", "Open in Nexus browser"),
     QT_TRANSLATE_NOOP("ModListMenu", "Open on mod.io"),
     QT_TRANSLATE_NOOP("ModListMenu", "Open on Thunderstore"),
     QT_TRANSLATE_NOOP("ModListMenu", "Open on Steam Workshop"),

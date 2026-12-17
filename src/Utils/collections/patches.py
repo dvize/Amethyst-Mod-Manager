@@ -16,9 +16,12 @@ from __future__ import annotations
 import zlib
 import configparser
 import hashlib
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
+
+from Utils.filegraph.paths import EXCLUDE_NAMES, index_key_for_raw
 
 try:
     import bsdiff4  # type: ignore
@@ -41,6 +44,25 @@ class PatchResult:
 def _crc32_hex(data: bytes) -> str:
     """Match Vortex's format: 8-char uppercase hex of unsigned CRC32."""
     return f"{zlib.crc32(data) & 0xFFFFFFFF:08X}"
+
+
+_HEX_DIGITS = frozenset("0123456789ABCDEF")
+
+
+def _crc_matches(src: bytes, actual_crc: str, expected_crc: object) -> bool:
+    """Return True when ``actual_crc`` matches Vortex's ``expected_crc``.
+
+    Vortex emits ``""`` or ``"0"`` for 0-byte files and may omit leading zeros
+    on shorter hex CRCs instead of zero-padding to 8 characters.
+    """
+    if expected_crc is None:
+        return False
+    expected = str(expected_crc).strip().upper()
+    if not expected:
+        return len(src) == 0
+    if len(expected) < 8 and all(ch in _HEX_DIGITS for ch in expected):
+        expected = expected.zfill(8)
+    return actual_crc.upper() == expected
 
 
 def _tag_mod_as_patched(
@@ -70,6 +92,27 @@ def _tag_mod_as_patched(
         pass
 
 
+def _index_patch_targets(mod_dir: Path, patch_keys: set[str],
+                         strip_prefixes: frozenset[str],
+                         strip_paths: list[str]) -> dict[str, Path | None]:
+    targets: dict[str, Path | None] = {}
+    if not (strip_prefixes or strip_paths):
+        return targets
+
+    patch_names = {key.rsplit("/", 1)[-1] for key in patch_keys} - EXCLUDE_NAMES
+    for directory, _, files in os.walk(mod_dir, followlinks=False):
+        base = Path(directory)
+        for name in files:
+            if name.lower() not in patch_names:
+                continue
+            candidate = base / name
+            key = index_key_for_raw(candidate.relative_to(mod_dir).as_posix(),
+                                    strip_prefixes, strip_paths)
+            if key in patch_keys and not candidate.is_symlink() and candidate.is_file():
+                targets[key] = None if key in targets else candidate
+    return targets
+
+
 def apply_collection_patches(
     archive_root: Path,
     collection_schema: dict,
@@ -78,6 +121,8 @@ def apply_collection_patches(
     log_fn: Callable[[str], None] | None = None,
     collection_slug: str = "",
     collection_revision: "str | None" = None,
+    *,
+    strip_rules_for: Callable[[str, bool], tuple[frozenset[str], list[str]]] | None = None,
 ) -> PatchResult:
     """Apply every patch listed in ``collection_schema`` whose CRC matches.
 
@@ -146,6 +191,7 @@ def apply_collection_patches(
         if meta_path.is_file():
             receipts.read(meta_path, encoding="utf-8")
 
+        projected_targets = None
         for rel_path, expected_crc in patches.items():
             # collection.json stores Windows-style separators; normalise so the
             # path resolves on Linux too.
@@ -158,9 +204,21 @@ def apply_collection_patches(
                 result.missing_diff += 1
                 continue
             if not target_file.is_file():
-                log(f"Collection patches: target file not in staging: {target_file}")
-                result.missing_target += 1
-                continue
+                if projected_targets is None and strip_rules_for is not None:
+                    root_mod = receipts.get("General", "rootFolder", fallback="").lower()
+                    prefixes, paths = strip_rules_for(installed_folder, root_mod in ("true", "1", "yes"))
+                    patch_keys = {path.replace("\\", "/").lower() for path in patches}
+                    projected_targets = _index_patch_targets(mod_dir, patch_keys, prefixes, paths)
+                key = rel_norm.lower()
+                match = projected_targets.get(key) if projected_targets else None
+                if match is None:
+                    if projected_targets is not None and key in projected_targets:
+                        log(f"Collection patches: ambiguous staging target: {target_file}")
+                    else:
+                        log(f"Collection patches: target file not in staging: {target_file}")
+                    result.missing_target += 1
+                    continue
+                target_file = match
 
             tmp = target_file.with_suffix(target_file.suffix + ".patched")
             try:
@@ -173,7 +231,7 @@ def apply_collection_patches(
                     result.already_applied += 1
                     continue
                 actual_crc = _crc32_hex(src)
-                if actual_crc.upper() != str(expected_crc).upper():
+                if not _crc_matches(src, actual_crc, expected_crc):
                     log(f"Collection patches: CRC mismatch for {rel_path} "
                         f"(expected {expected_crc}, got {actual_crc}) - skipping")
                     result.crc_mismatch += 1

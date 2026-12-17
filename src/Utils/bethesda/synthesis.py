@@ -223,7 +223,7 @@ def _markers_dir(pfx: Path) -> Path:
     return pfx / ".synthesis_setup"
 
 
-def _is_done(pfx: Path, step: str) -> bool:
+def _is_done(pfx: Path, step: str, *, xedit_winxp: bool = True) -> bool:
     from .synthesis_setup import SynthesisSetupError, dotnet_present, registry_patches_present, win11_present
     from Utils.wine.registry import read_value
 
@@ -243,7 +243,7 @@ def _is_done(pfx: Path, step: str) -> bool:
     if step == "mscoree_cleanup":
         return read_value(pfx, r"Software\Wine\DllOverrides", "*mscoree", hive="user.reg") is None
     if step == "regedit_v2":
-        return registry_patches_present(pfx)
+        return registry_patches_present(pfx, xedit_winxp=xedit_winxp)
     if step == "nuget_config_v9":
         cfg = pfx / "drive_c/users/steamuser/AppData/Roaming/NuGet/NuGet.Config"
         return cfg.is_file() and _valid_nuget_config(cfg.read_text(encoding="utf-8", errors="replace"))
@@ -632,12 +632,19 @@ def _step_win11_version(pfx: Path, wine: Path, log: LogFn) -> bool:
     return False
 
 
-def _build_reg_blob() -> str:
+def _build_reg_blob(pfx: Path, *, xedit_winxp: bool) -> str:
+    from Utils.wine.registry import HIVE_USER, read_value
+
     lines = ["Windows Registry Editor Version 5.00", ""]
     for exe in _XEDIT_EXECUTABLES:
-        lines.append(f"[HKEY_CURRENT_USER\\Software\\Wine\\AppDefaults\\{exe}]")
-        lines.append('"Version"="winxp"')
-        lines.append("")
+        key = rf"Software\Wine\AppDefaults\{exe}"
+        if xedit_winxp:
+            version = '"Version"="winxp"'
+        elif (read_value(pfx, key, "Version", hive=HIVE_USER) or "").casefold() == "winxp":
+            version = '"Version"=-'
+        else:
+            continue
+        lines.extend((f"[HKEY_CURRENT_USER\\{key}]", version, ""))
     lines.append(
         "[HKEY_CURRENT_USER\\Software\\Wine\\AppDefaults\\"
         "Pandora Behaviour Engine+.exe\\X11 Driver]")
@@ -654,19 +661,23 @@ def _build_reg_blob() -> str:
 
 
 def _step_regedit(pfx: Path, wine: Path, log: LogFn) -> bool:
-    if _is_done(pfx, "regedit_v2"):
+    from .xedit import xedit_needs_winxp
+
+    env = _base_env(pfx, wine)
+    xedit_winxp = xedit_needs_winxp(wine, env)
+    if _is_done(pfx, "regedit_v2", xedit_winxp=xedit_winxp):
         log("  Registry patches already applied, skipping.")
         return True
     log("Applying registry patches (xEdit compat, DLL overrides, X11 focus) …")
     with tempfile.NamedTemporaryFile(
         mode="w", suffix=".reg", delete=False, encoding="utf-8", dir=pfx,
     ) as tf:
-        tf.write(_build_reg_blob())
+        tf.write(_build_reg_blob(pfx, xedit_winxp=xedit_winxp))
         reg_path = tf.name
     try:
         result = _run_setup_command(
             _wine_command(wine, "regedit", reg_path),
-            env=_base_env(pfx, wine),
+            env=env,
             capture_output=True, text=True, errors="replace", timeout=60,
         )
         if result.returncode != 0:
@@ -680,7 +691,7 @@ def _step_regedit(pfx: Path, wine: Path, log: LogFn) -> bool:
             pass
     from .synthesis_setup import flush_prefix, registry_patches_present
     flush_prefix(pfx, wine, log)
-    if not registry_patches_present(pfx):
+    if not registry_patches_present(pfx, xedit_winxp=xedit_winxp):
         log("  Registry patches could not be verified.")
         return False
     _mark_done(pfx, "regedit_v2")
@@ -1101,7 +1112,7 @@ def deploy_active_profile(game: "BaseGame", profile: str, log: LogFn) -> bool:
 
 
 def launch_synthesis(game: "BaseGame", proton_script: Path, profile: str,
-                     log: LogFn) -> None:
+                     log: LogFn, *, owner=None) -> None:
     """Deploy the active profile, link My Games, run Synthesis.exe via
     ``proton run`` and wait for it to close.  Plugins.txt should already be
     linked by the caller (symlink_plugins); My-Games links are made here and
@@ -1123,6 +1134,8 @@ def launch_synthesis(game: "BaseGame", proton_script: Path, profile: str,
     # can load libvulkan (see Utils.wine.protontricks.strip_appimage_env).
     from Utils.wine.protontricks import strip_appimage_env
     from Utils.launchers.steam import proton_run_command
+    from Utils.processes.report import wizard_failure
+    from time import monotonic
     env = strip_appimage_env(os.environ.copy())
     env["STEAM_COMPAT_DATA_PATH"] = str(synthesis_prefix_parent(game))
     env["STEAM_COMPAT_CLIENT_INSTALL_PATH"] = str(
@@ -1149,10 +1162,13 @@ def launch_synthesis(game: "BaseGame", proton_script: Path, profile: str,
         log_path = sdir / "synthesis.log"
         from Utils.diagnostics.privacy import open_redacted_log
         with open_redacted_log(log_path, "w") as log_f:
+            started = monotonic()
             proc = subprocess.Popen(
                 proton_run_command(proton_script, "run", str(exe), env=env),
                 env=env, cwd=str(sdir), stdout=log_f, stderr=subprocess.STDOUT)
-            proc.wait()
+            status = proc.wait()
+        wizard_failure(owner, "proton", started=started, status=status)
         log(f"Synthesis closed. Output log: {log_path}")
     except Exception as exc:
+        wizard_failure(owner, "proton", error=exc)
         log(f"Launch error: {exc}")

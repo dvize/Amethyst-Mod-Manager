@@ -1,15 +1,21 @@
 """Shared Bethesda Data-folder deployment and profile support."""
 
+import filecmp
 import json
+import os
 import shutil
+import tempfile
 from pathlib import Path
 
 from Games.base_game import BaseGame, MODERN_DIRECTX_DEPS, WizardTool
-from Games.Bethesda.bethesda_ini import _read_ini_key, _set_ini_key
-from Utils.atomic_write import write_atomic_text
+from Games.Bethesda.bethesda_ini import (
+    _read_ini_key, _set_ini_key, game_default_ini, resolve_ini_path, seed_missing_ini,
+)
+from Utils.atomic_write import write_atomic, write_atomic_text
 from Utils.config_paths import get_profiles_dir
 from Utils.deployment import (
     LinkMode,
+    RestoreIncompleteError,
     cleanup_custom_deploy_dirs,
     deploy_core,
     deploy_custom_rules,
@@ -25,6 +31,7 @@ from Utils.deployment import (
     restore_custom_rules,
     restore_data_core,
 )
+from Utils.games.frameworks import resolve_file_ci
 from Utils.mods.modlist import read_modlist
 from Utils.vfs import ProfileVFSGameMixin
 
@@ -568,20 +575,7 @@ class BethesdaBase(ProfileVFSGameMixin, BaseGame):
 
     _MYGAMES_DOCS = Path("drive_c/users/steamuser/Documents/My Games")
 
-    @staticmethod
-    def _resolve_ini_path(directory: Path, filename: str) -> Path:
-        """Keep an existing INI's on-disk casing, or use the configured name."""
-        target = directory / filename
-        if target.is_file() or target.is_symlink():
-            return target
-        try:
-            for entry in directory.iterdir():
-                if (entry.name.casefold() == filename.casefold()
-                        and (entry.is_file() or entry.is_symlink())):
-                    return entry
-        except OSError:
-            pass
-        return target
+    _resolve_ini_path = staticmethod(resolve_ini_path)
 
     def _get_archive_ini_path(self) -> "Path | None":
         """Return the primary INI used for archive invalidation (back-compat)."""
@@ -635,14 +629,18 @@ class BethesdaBase(ProfileVFSGameMixin, BaseGame):
                  f"{stem}Custom.ini", *self._PROFILE_SAVES_INI_FILES]
         return next((name for name in names if name and name.casefold() == filename.casefold()), filename)
 
-    @staticmethod
-    def _profile_ini_link_dir(target: Path) -> "Path | None":
+    def _profile_ini_link_dir(self, target: Path, *,
+                              ini_name: str | None = None) -> Path | None:
         if not target.is_symlink():
             return None
         try:
             source = target.readlink()
             if not source.is_absolute():
                 source = target.parent / source
+            if (source.name.casefold() != (ini_name or target.name).casefold()
+                    or source.parent.name.casefold() != self._PROFILE_INI_SUBDIR.casefold()
+                    or source.parent.parent.parent.name.casefold() != "profiles"):
+                return None
             return source.parent.resolve()
         except (OSError, RuntimeError):
             return None
@@ -671,19 +669,42 @@ class BethesdaBase(ProfileVFSGameMixin, BaseGame):
             backup.rename(target)
             log_fn(f"  Restored {target.name} from .bak")
 
+    def _detach_stale_profile_ini_links(self, mygames_dirs, active_ini_dir, log_fn) -> None:
+        for mygames in mygames_dirs:
+            if not mygames.is_dir():
+                continue
+            for target in mygames.iterdir():
+                if target.suffix.casefold() != ".ini":
+                    continue
+                source_dir = self._profile_ini_link_dir(target)
+                if source_dir is None or (source_dir == active_ini_dir and target.is_file()):
+                    continue
+                backup = target.with_suffix(".bak")
+                if backup.is_file() and self._profile_ini_link_dir(backup, ini_name=target.name) is None:
+                    backup.replace(target)
+                    log_fn(f"  Restored {target.name} from .bak in place of a stale profile INI link.")
+                elif target.is_file():
+                    write_atomic(target, target.read_bytes())
+                    log_fn(f"  Detached {target.name} from its previous profile.")
+                else:
+                    target.unlink()
+                    log_fn(f"  Removed broken profile INI link: {target.name}")
+
     def _symlink_profile_ini_files(self, profile: str, log_fn) -> None:
         """Link profile INIs using the game's filenames, preserving prefix backups."""
         _log = log_fn
+        mygames_dirs = self._mygames_paths()
+        ini_dir = self._profile_ini_dir(profile) if self._profile_ini_files else None
+        self._detach_stale_profile_ini_links(
+            mygames_dirs, ini_dir.resolve() if ini_dir is not None else None, _log)
         if self._PROFILE_SAVES_INI_FILES:
             from Games.Bethesda.profile_saves import restore_profile_saves
             restore_profile_saves(self, _log)
-        if not self._profile_ini_files:
+        if ini_dir is None:
             return
-        mygames_dirs = self._mygames_paths()
         if not mygames_dirs:
             _log("  WARN: Prefix path not set - skipping profile INI symlinks.")
             return
-        ini_dir = self._profile_ini_dir(profile)
         ini_dir.mkdir(parents=True, exist_ok=True)
         ini_files = {}
         for src in sorted(ini_dir.iterdir()):
@@ -834,6 +855,11 @@ class BethesdaBase(ProfileVFSGameMixin, BaseGame):
 
         self._write_dummy_bsa_file(_log)
         primary_ini = ini_paths[0]
+        default_ini = game_default_ini(self.get_game_path(), primary_ini.name)
+        if seed_missing_ini(primary_ini, default_ini):
+            _log(f"  Created {primary_ini.name} from the game's default INI.")
+        archive_list = (_read_ini_key(default_ini, "Archive", self._invalidation_archive_list_key,
+                                      case_insensitive=True) if default_ini else "")
         longest_list = ""
         for ini_path in ini_paths:
             ini_path.parent.mkdir(parents=True, exist_ok=True)
@@ -847,7 +873,9 @@ class BethesdaBase(ProfileVFSGameMixin, BaseGame):
                 self._strip_archive_list_keys(ini_path)
                 continue
             written = self._apply_dummy_bsa_invalidation_ini(
-                ini_path, prev_mod_bsas, new_mod_bsas)
+                ini_path, prev_mod_bsas, new_mod_bsas, fallback_list=archive_list or "")
+            if ini_path == primary_ini and written:
+                archive_list = written
             if len(written) > len(longest_list):
                 longest_list = written
 
@@ -1039,24 +1067,29 @@ class BethesdaBase(ProfileVFSGameMixin, BaseGame):
         self, ini_path: Path,
         prev_mod_bsas: "list[str] | None" = None,
         new_mod_bsas: "list[str] | None" = None,
+        *, fallback_list: str = "",
     ) -> str:
         bsa_name = self._invalidation_bsa_name
         if bsa_name is None:
             return ""
         from Utils.bsa.invalidation import (
             ensure_in_archive_list, append_to_archive_list,
-            remove_many_from_archive_list,
+            remove_from_archive_list, remove_many_from_archive_list,
         )
         key = self._invalidation_archive_list_key
-        current = _read_ini_key(ini_path, "Archive", key) or ""
-        updated = ensure_in_archive_list(current, bsa_name)
+        current = _read_ini_key(ini_path, "Archive", key, case_insensitive=True) or ""
+        base_list = current
         if self._archive_list_needs_mod_bsas:
             prev = self._tracked_mod_bsas() if prev_mod_bsas is None else prev_mod_bsas
+            base_list = remove_many_from_archive_list(base_list, prev)
+        if not remove_from_archive_list(base_list, bsa_name):
+            base_list = fallback_list or base_list
+        updated = ensure_in_archive_list(base_list, bsa_name)
+        if self._archive_list_needs_mod_bsas:
             mod_bsas = self._deployed_mod_bsas() if new_mod_bsas is None else new_mod_bsas
-            updated = remove_many_from_archive_list(updated, prev)
             updated = append_to_archive_list(updated, mod_bsas)
         if updated != current:
-            _set_ini_key(ini_path, "Archive", key, updated)
+            _set_ini_key(ini_path, "Archive", key, updated, case_insensitive=True)
         _set_ini_key(ini_path, "Archive", "SInvalidationFile", "")
         return updated
 
@@ -1224,7 +1257,6 @@ class BethesdaBase(ProfileVFSGameMixin, BaseGame):
         rel_path = self._script_extender_runtime_ini
         if self._game_path is None or rel_path is None:
             return None
-        from Utils.games.frameworks import resolve_file_ci
         return (resolve_file_ci(self._game_path, rel_path)
                 or self._game_path / rel_path)
 
@@ -1444,6 +1476,10 @@ class BethesdaBase(ProfileVFSGameMixin, BaseGame):
         remove_probe_stub_dirs(self._game_path, self.probe_stub_dirs,
                                log_fn=_log)
 
+        active = self._active_profile_dir
+        self._detach_stale_profile_ini_links(
+            self._mygames_paths(),
+            self._profile_ini_dir(active.name).resolve() if active is not None else None, _log)
         _log("Restore: reverting archive invalidation ...")
         self.revert_archive_invalidation(_log)
 
@@ -1507,3 +1543,199 @@ class BethesdaBase(ProfileVFSGameMixin, BaseGame):
             self._remove_profile_saves_symlinks(_active.name, _log)
 
         _log("Restore complete.")
+
+
+class DirectScriptExtenderGame(BethesdaBase):
+    supports_script_extender_swap = False
+    post_deploy_failure_is_fatal = True
+    _script_extender_name: str
+
+    def _vfs_direct_launch_exe(self) -> str:
+        return self._script_extender_exe
+
+    @property
+    def supports_incremental_deploy(self) -> bool:
+        if not super().supports_incremental_deploy:
+            return False
+        root = self.get_game_path()
+        if root is None:
+            return False
+        loader, runtime, backup = self._script_extender_paths(root)
+        # Full redeploy reinstates the mod's INI after undoing the legacy swap.
+        if not backup.is_file():
+            return True
+        return (self._legacy_runtime_override(root, backup) is None
+                and not self._runtime_is_loader(runtime, loader))
+
+    @staticmethod
+    def _runtime_is_loader(runtime: Path, loader: Path) -> bool:
+        return (runtime.is_file() and loader.is_file()
+                and filecmp.cmp(runtime, loader, shallow=False))
+
+    @property
+    def restore_whitelist(self) -> list:
+        from Utils.deployment import RestoreWhitelistRule
+        backup = Path(self.exe_name).with_suffix(".bak").name
+        return [*super().restore_whitelist,
+                RestoreWhitelistRule(path="", filenames=[backup])]
+
+    def _script_extender_paths(self, game_path: Path) -> tuple[Path, Path, Path]:
+        runtime = Path(self.exe_name)
+        names = (Path(self._script_extender_exe), runtime, runtime.with_suffix(".bak"))
+        return tuple(resolve_file_ci(game_path, name) or game_path / name for name in names)
+
+    def get_launch_handoff(self, profile: str | None = None):
+        if self.vfs_launch_enabled:
+            return super().get_launch_handoff(profile)
+        game_path = self.get_game_path()
+        if game_path is None:
+            return None
+        loader, runtime, _backup = self._script_extender_paths(game_path)
+        if not loader.is_file():
+            return None
+        from Utils.launchers.handoff import LaunchHandoff, LaunchHandoffField
+        command = (
+            "bash -c 'exec \"${@/%"
+            f"{runtime.name}/{loader.name}"
+            "}\"' -- %command%"
+        )
+        return LaunchHandoff(
+            launcher_id=f"steam-{self._script_extender_name.lower()}",
+            launcher_name="Steam",
+            instructions=(
+                "Open Properties → General and paste this into Launch Options."
+            ),
+            fields=(LaunchHandoffField("Launch Options", command),),
+            note=(
+                f"Set this while {self._script_extender_name} is installed. "
+                f"Keep the game executable named {runtime.name}. "
+                f"Amethyst's {loader.name} Run entry launches it directly "
+                "and does not require this setting."
+            ),
+        )
+
+    def _remove_script_extender_runtime_override(self, log_fn) -> None:
+        # Recover before Restore removes the deployed INI and loader.
+        self._restore_launcher(log_fn)
+
+    def pre_clean_game_folder(self, log_fn) -> None:
+        self._restore_launcher(log_fn)
+        self._restore_custom_routing_rules(log_fn)
+
+    def _restore_launcher(self, log_fn) -> None:
+        game_path = self.get_game_path()
+        if game_path is None:
+            return
+        loader, runtime, backup = self._script_extender_paths(game_path)
+        if not backup.is_file():
+            return
+        override = self._legacy_runtime_override(game_path, backup)
+        runtime_matches = self._runtime_is_loader(runtime, loader)
+        if override is None and not runtime_matches:
+            log_fn(f"  Kept unrecognized launcher backup {backup.name}.")
+            return
+        if self._runtime_is_loader(backup, loader):
+            raise RestoreIncompleteError(
+                f"{backup.name} contains the {self._script_extender_name} loader. "
+                f"Restore the original {runtime.name} before deploying.")
+        if runtime.is_file() and not runtime_matches:
+            raise RestoreIncompleteError(
+                f"Could not verify {runtime.name} as a copy of {loader.name}. "
+                f"Check {runtime.name} and {backup.name} before restoring.")
+        if override is not None:
+            ini_path, original_ini, cleaned_ini = override
+            linked_ini = ini_path.is_symlink() or ini_path.stat().st_nlink > 1
+            if original_ini == f"[Loader]\nRuntimeName={backup.name}\n".encode():
+                ini_path.unlink()
+            else:
+                write_atomic(ini_path, cleaned_ini)
+        try:
+            backup.replace(runtime)
+        except OSError:
+            if override is not None:
+                write_atomic(ini_path, original_ini)
+            raise
+        if override is not None:
+            if linked_ini and ini_path.is_file():
+                self._record_deployed_ini(ini_path, log_fn)
+            log_fn(f"  Removed Amethyst RuntimeName from {self._script_extender_runtime_ini}.")
+        log_fn(f"  Restored {runtime.name} from {backup.name}.")
+
+    def _legacy_runtime_override(
+        self, root: Path, backup: Path,
+    ) -> tuple[Path, bytes, bytes] | None:
+        ini = resolve_file_ci(root, self._script_extender_runtime_ini)
+        if ini is None:
+            return None
+        original = ini.read_bytes()
+        backup_name = os.fsencode(backup.name.lower())
+        kept = []
+        in_loader = False
+        for line in original.splitlines(keepends=True):
+            text = line.removeprefix(b"\xef\xbb\xbf").strip().lower()
+            if text.startswith(b"[") and text.endswith(b"]"):
+                in_loader = text[1:-1].strip() == b"loader"
+            elif in_loader:
+                name, _, value = text.partition(b"=")
+                if name.strip() == b"runtimename" and value.strip() == backup_name:
+                    continue
+            kept.append(line)
+        cleaned = b"".join(kept)
+        if cleaned != original:
+            return ini, original, cleaned
+        return None
+
+    def _record_deployed_ini(self, ini: Path, log_fn) -> None:
+        # Restore otherwise treats the detached INI as a user edit to the staged mod.
+        from Utils.deployment.standard import _DEPLOY_STATS_NAME, _write_deploy_stats_delta
+        stats = self.get_effective_filemap_path().parent / _DEPLOY_STATS_NAME
+        if stats.is_file():
+            rel = self._script_extender_runtime_ini.relative_to("Data").as_posix()
+            st = ini.stat()
+            updates = {rel.lower(): (rel, st.st_size, st.st_mtime_ns)}
+            _write_deploy_stats_delta(stats, updates, log_fn)
+
+    def _clear_orphaned_runtime_override(self, root: Path, log_fn) -> Path | None:
+        loader, runtime, backup = self._script_extender_paths(root)
+        if backup.exists() or not runtime.is_file() or not loader.is_file():
+            return
+        override = self._legacy_runtime_override(root, backup)
+        if override is None:
+            return
+        if self._runtime_is_loader(runtime, loader):
+            raise RestoreIncompleteError(
+                f"{runtime.name} contains the loader and {backup.name} is missing. "
+                f"Restore the original {runtime.name} before deploying.")
+        ini, _, cleaned = override
+        write_atomic(ini, cleaned)
+        log_fn(f"  Removed stale RuntimeName from {self._script_extender_runtime_ini}.")
+        return ini
+
+    def swap_launcher(self, log_fn) -> None:
+        self._restore_launcher(log_fn)
+        log_fn(f"  {self.name} uses {self._script_extender_exe} directly.")
+
+    def post_deploy(self, log_fn=None) -> None:
+        super().post_deploy(log_fn=log_fn)
+        if self.vfs_launch_enabled:
+            return
+        game_path = self.get_game_path()
+        if game_path is None:
+            return
+        ini = self._clear_orphaned_runtime_override(game_path, log_fn or (lambda _: None))
+        if ini is not None:
+            self._record_deployed_ini(ini, log_fn)
+        loader, _runtime, _backup = self._script_extender_paths(game_path)
+        if not loader.is_symlink():
+            return
+        fd, temp_name = tempfile.mkstemp(
+            prefix=f".{loader.name}.amethyst-", dir=loader.parent)
+        os.close(fd)
+        temporary = Path(temp_name)
+        try:
+            shutil.copy2(loader, temporary)
+            temporary.replace(loader)
+        finally:
+            temporary.unlink(missing_ok=True)
+        if log_fn:
+            log_fn(f"  Materialized {loader.name} in the game directory.")

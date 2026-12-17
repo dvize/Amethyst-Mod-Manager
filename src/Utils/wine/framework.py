@@ -12,7 +12,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-from Utils.atomic_write import write_atomic_text
+from Utils.atomic_write import atomic_writer, write_atomic_text
 from Utils.wine import registry
 
 
@@ -24,6 +24,14 @@ _PACKAGES = {
             "https://download.visualstudio.microsoft.com/download/pr/7afca223-55d2-470a-8edc-6a1739ae3252/abd170b4b0ec15ad0222a809b761a036/ndp48-x86-x64-allos-enu.exe",
             "95889d6de3f2070c07790ad6cf2000d33d9a1bdfc6a381725ab82ab1c314fd53"),
 }
+# Files the .NET Framework 4.0 and 4.8 packages install into system32/syswow64.
+_SYSTEM_FILES = (
+    "aspnet_counters.dll", "dfshim.dll", "dxva2.dll", "evr.dll", "mscoree.dll", "mscorier.dll",
+    "msvcp110_clr0400.dll", "msvcp120_clr0400.dll", "msvcp140_clr0400.dll", "msvcr100_clr0400.dll",
+    "msvcr110_clr0400.dll", "msvcr120_clr0400.dll", "netfxperf.dll", "presentationhost.exe",
+    "presentationhostproxy.dll", "rgb9rast_2.dll", "ucrtbase_clr0400.dll", "uiautomationcore.dll",
+    "vcruntime140_clr0400.dll",
+)
 _PROBE = '''using System;
 class Verify {
     static int Main() {
@@ -43,6 +51,25 @@ def _exchange(left, right):
     if rename(-100, os.fsencode(left), -100, os.fsencode(right), 2):
         error = ctypes.get_errno()
         raise OSError(error, os.strerror(error))
+
+
+def _packed_guid(guid):
+    parts = guid.strip("{}").split("-")
+    tail = "".join(parts[3:])
+    return (parts[0][::-1] + parts[1][::-1] + parts[2][::-1]
+            + "".join(tail[i + 1] + tail[i] for i in range(0, len(tail), 2))).upper()
+
+
+def _msi_product_registered(prefix, guid):
+    product = _packed_guid(guid)
+    install_properties = (
+        r"Software\Microsoft\Windows\CurrentVersion\Installer\UserData\S-1-5-18\Products"
+        rf"\{product}\InstallProperties"
+    )
+    return (
+        registry.key_exists(prefix, rf"Software\Classes\Installer\Products\{product}")
+        and registry.key_exists(prefix, install_properties)
+    )
 
 
 def _download(version, log):
@@ -192,15 +219,46 @@ class _Installer:
         for key in (r"HKLM\Software\Microsoft\.NETFramework", r"HKLM\Software\Wow6432Node\Microsoft\.NETFramework"):
             self.run("reg", "add", key, "/v", "OnlyUseLatestCLR", "/t", "REG_DWORD", "/d", "1", "/f")
 
+    def detach_links(self):
+        from Utils.wine.health import DllOrigin, dll_origin
+
+        windows = self.prefix / "drive_c/windows"
+        for folder in ("Microsoft.NET", "system32", "syswow64"):
+            directory = windows / folder
+            if not directory.is_dir() or not directory.resolve().is_relative_to(self.prefix):
+                continue
+            candidates = (directory.rglob("*") if folder == "Microsoft.NET"
+                          else (directory / name for name in _SYSTEM_FILES))
+            for link in candidates:
+                if not link.is_symlink() or not link.is_file():
+                    continue
+                target = link.resolve()
+                if target.is_relative_to(self.prefix):
+                    continue
+                subdir = str(link.parent.relative_to(windows))
+                if dll_origin(self.prefix, link.name, subdir=subdir) is not DllOrigin.BUILTIN:
+                    continue
+                with target.open("rb") as source, atomic_writer(link, mode="xb") as pending:
+                    shutil.copyfileobj(source, pending)
+                    os.fchmod(pending.fileno(), 0o644)
+
     def remove_mono(self):
         self.log("Removing Wine Mono from this prefix and clearing its .NET setup entries…")
         products = set()
+        orphans = set()
         for root in (r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
                      r"Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall"):
-            pattern = re.escape(registry.escape_key(root)) + r"\\\\\{[0-9A-Fa-f-]{36}\}"
+            pattern = (re.escape(registry.escape_key(root))
+                       + r"\\\\\{[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}")
             for key, values in registry.find_sections(self.prefix, pattern):
                 if values.get("displayname", "").startswith("Wine Mono"):
-                    products.add(key.rsplit("\\", 1)[-1])
+                    guid = key.rsplit("\\", 1)[-1]
+                    if _msi_product_registered(self.prefix, guid):
+                        products.add(guid)
+                    else:
+                        orphans.add(key.replace("\\\\", "\\"))
+        for key in sorted(orphans):
+            self.run("reg", "delete", "HKLM\\" + key, "/f", allow_failure=True)
         for guid in sorted(products):
             self.run("msiexec", "/x", guid, "/qn", "/norestart", label="Removing Wine Mono", timeout=300)
         for key in (r"HKLM\Software\Microsoft\NET Framework Setup\NDP\v4",
@@ -259,6 +317,7 @@ class _Installer:
                 self.recover()
                 raise
             try:
+                self.detach_links()
                 version = registry.read_value(self.prefix, r"Software\Wine", "Version", hive=registry.HIVE_USER)
                 if "4.0" in packages:
                     self.remove_mono()

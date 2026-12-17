@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import quote
 
 import keyring
 import requests
@@ -69,6 +70,7 @@ _SUPPORTED_COLLECTION_SCHEMA_ID = 1
 
 # How long to wait after a 429 before retrying (seconds)
 _RATE_LIMIT_BACKOFF = 2.0
+_CONNECTION_BACKOFF = 1.0
 _MAX_RETRIES = 3
 # Upper bound for a server-supplied numeric Retry-After header (seconds)
 _RETRY_AFTER_CAP = 30.0
@@ -215,6 +217,21 @@ class NexusModInfo:
     file_size_kb: int = 0       # primary file size in KB (GraphQL fileSize), 0 if absent
 
 
+@dataclass(frozen=True)
+class NexusModImage:
+    title: str
+    thumbnail_url: str
+    preview_url: str
+    full_url: str = ""
+
+
+@dataclass(frozen=True)
+class NexusModGallery:
+    images: tuple[NexusModImage, ...] = ()
+    adult_content: bool = False
+    blurred: bool = False
+
+
 @dataclass
 class NexusModFile:
     """A single file entry for a mod."""
@@ -308,6 +325,7 @@ class NexusModUpdateInfo:
     category_name: str = ""                 # Category display name
     uploaded_by: str = ""                   # Nexus username that uploaded the mod
     files: list["NexusModFile"] = field(default_factory=list)  # from batch; avoids REST get_mod_files
+    requirements_complete: bool = True
 
 
 @dataclass
@@ -648,6 +666,30 @@ class RateLimitError(NexusAPIError):
         super().__init__("Rate limit exceeded - slow down", 429, url)
 
 
+class NexusResponseError(NexusAPIError):
+    pass
+
+
+def report_api_failure(api, error: Exception, operation: str) -> None:
+    if isinstance(error, NexusAPIError) and 500 <= error.status_code < 600:
+        return
+
+    from Nexus.nexus_oauth import OAuthRefreshError
+    from Utils.diagnostics.crash_reports import Failure, report_failure
+
+    cause = error.__cause__
+    if (isinstance(error, NexusAPIError) and error.status_code == 401
+            and time.monotonic() - getattr(api, "_oauth_refreshed_at", float("-inf")) < 60):
+        report_failure(Failure.NEXUS_AUTH, component=operation, status=401, reason="after_refresh",
+                       stage="request_after_refresh")
+    elif any(isinstance(exc, OAuthRefreshError) and not exc.token_revoked for exc in (error, cause)):
+        report_failure(Failure.NEXUS_AUTH, component=operation, reason="refresh_failed",
+                       stage="refresh_access_token")
+    elif any(isinstance(exc, (NexusResponseError, requests.exceptions.JSONDecodeError))
+             for exc in (error, cause)):
+        report_failure(Failure.NEXUS_RESPONSE, component=operation, stage="validate_response")
+
+
 class NexusAPI:
     """
     Synchronous Nexus Mods v1 REST client.
@@ -699,6 +741,7 @@ class NexusAPI:
         """
         # Import here to avoid a circular dependency at module load time
         from Nexus.nexus_oauth import refresh_if_needed
+        previous_token = tokens.access_token
         tokens = refresh_if_needed(tokens)
 
         instance = cls.__new__(cls)
@@ -708,6 +751,8 @@ class NexusAPI:
         instance._cached_user = None
         instance._cached_user_ts = 0.0
         instance._oauth_tokens = tokens
+        if tokens.access_token != previous_token:
+            instance._oauth_refreshed_at = time.monotonic()
         instance._oauth_lock = threading.RLock()
         instance._graphql_slots = threading.BoundedSemaphore(4)
         instance._game_id_cache = {}
@@ -732,6 +777,7 @@ class NexusAPI:
             new_tokens = refresh_if_needed(tokens)
             if new_tokens.access_token != tokens.access_token:
                 self._oauth_tokens = new_tokens
+                self._oauth_refreshed_at = time.monotonic()
                 self._session.headers["Authorization"] = f"Bearer {new_tokens.access_token}"
 
     # -- low-level ----------------------------------------------------------
@@ -908,8 +954,9 @@ class NexusAPI:
                       op: str = "GraphQL",
                       retries: int = _MAX_RETRIES,
                       base_url: str = GRAPHQL_BASE,
-                      session: requests.Session | None = None) -> requests.Response:
-        """POST to a Nexus GraphQL endpoint (OAuth refresh + 429 retry)."""
+                      session: requests.Session | None = None, *,
+                      retry_connection: bool = False) -> requests.Response:
+        """POST to Nexus GraphQL, with connection retries for opted-in queries."""
         # Returns the raw response. Pass base_url=GRAPHQL_SEARCH_BASE for the
         # public mods-listing queries (see the constant's comment for why).
         with self._oauth_lock:
@@ -943,6 +990,12 @@ class NexusAPI:
                             perftrace.mark("nexus.graphql.http",
                                            time.perf_counter() - request_started)
             except requests.ConnectionError as exc:
+                if retry_connection and attempt + 1 < retries:
+                    wait = _CONNECTION_BACKOFF * 2 ** attempt
+                    app_log(f"Nexus {op}: connection failed, retrying in {wait:g}s "
+                            f"(attempt {attempt + 1}/{retries})")
+                    time.sleep(wait)
+                    continue
                 raise NexusAPIError(
                     f"Connection failed: {exc}", url=base_url) from exc
             except requests.Timeout as exc:
@@ -1276,6 +1329,53 @@ class NexusAPI:
 
     # -- Mods ---------------------------------------------------------------
 
+    def get_mod_gallery(self, game_domain: str, mod_id: int, *,
+                        show_adult: bool = False) -> NexusModGallery:
+        domain = quote(game_domain, safe="")
+        data = self._request_v3("GET", f"/games/{domain}/mods/{int(mod_id)}")
+        primary = data.get("primary_image") or {}
+        gallery = data.get("gallery_images") or []
+        adult = bool(data.get("adult_content"))
+        if not (primary or gallery) or (adult and not show_adult):
+            return NexusModGallery(adult_content=adult)
+
+        blur = False
+        if adult:
+            try:
+                settings = self._request_v3("GET", "/content-settings")
+            except NexusAPIError:
+                settings = {}
+            if settings.get("adult") is False:
+                return NexusModGallery(adult_content=True)
+            blur = settings.get("blur_adult_images") is not False
+
+        # Keep the cover first, using the gallery entry's title if it matches.
+        primary_url = primary.get("url")
+        if primary_url:
+            cover = next((image for image in gallery if image.get("url") == primary_url),
+                         primary)
+            gallery = [cover, *gallery]
+
+        thumbnail_key = "blurred_thumbnail_url" if blur else "thumbnail_url"
+        preview_key = "blurred_large_thumbnail_url" if blur else "large_thumbnail_url"
+        seen = set()
+        images = []
+        for image in gallery:
+            url = image.get("url")
+            thumbnail = image.get(thumbnail_key)
+            preview = image.get(preview_key) or thumbnail or (url if not blur else "")
+            if not isinstance(preview, str) or not preview.startswith("https://"):
+                continue
+            identity = url or preview
+            if identity in seen:
+                continue
+            seen.add(identity)
+            if not isinstance(thumbnail, str) or not thumbnail.startswith("https://"):
+                thumbnail = preview
+            full_url = url if not blur and isinstance(url, str) and url.startswith("https://") else ""
+            images.append(NexusModImage(image.get("title") or "", thumbnail, preview, full_url))
+        return NexusModGallery(tuple(images), adult_content=adult, blurred=blur)
+
     def get_mod(self, game_domain: str, mod_id: int) -> NexusModInfo:
         """Retrieve details about a specific mod."""
         d = self._get(f"/games/{game_domain}/mods/{mod_id}")
@@ -1300,8 +1400,8 @@ class NexusAPI:
             except Exception:
                 pass
         return NexusModInfo(
-            mod_id=d["mod_id"],
-            name=d["name"],
+            mod_id=d.get("mod_id") or mod_id,
+            name=d.get("name") or "",
             summary=d.get("summary", ""),
             description=d.get("description", ""),
             version=d.get("version", ""),
@@ -1688,15 +1788,20 @@ class NexusAPI:
         if key is not None and expires is not None:
             params["key"] = key
             params["expires"] = str(expires)
-        data = self._get(path, params=params or None)
-        return [
-            NexusDownloadLink(
-                name=d.get("name", ""),
-                short_name=d.get("short_name", ""),
-                URI=d["URI"],
-            )
-            for d in data
-        ]
+        try:
+            data = self._get(path, params=params or None)
+            if not isinstance(data, list):
+                raise NexusResponseError("Nexus returned an invalid download link list.")
+            return [
+                NexusDownloadLink(
+                    name=d.get("name", ""),
+                    short_name=d.get("short_name", ""),
+                    URI=d["URI"],
+                )
+                for d in data
+            ]
+        except (requests.exceptions.JSONDecodeError, AttributeError, KeyError, TypeError) as exc:
+            raise NexusResponseError("Nexus returned an invalid download link list.") from exc
 
     # -- MD5 lookup ---------------------------------------------------------
 
@@ -2133,18 +2238,35 @@ class NexusAPI:
             }
         }
         """
+        page_size = self._GRAPHQL_REQUIREMENTS_PAGE_SIZE
+
+        def requirements_page(node, offset):
+            mod_requirements = node.get("modRequirements")
+            page = (mod_requirements.get("nexusRequirements")
+                    if isinstance(mod_requirements, dict) else None)
+            if not isinstance(page, dict):
+                return None, []
+            total = page.get("totalCount")
+            nodes = page.get("nodes")
+            if (type(total) is not int or total < offset
+                    or not isinstance(nodes, list)
+                    or len(nodes) != min(total - offset, page_size)
+                    or not all(isinstance(row, dict) for row in nodes)):
+                return None, []
+            return total, self._parse_graphql_requirements(nodes)
+
         def fetch_batch(batch, session):
             results: dict[int, NexusModUpdateInfo] = {}
             requirement_totals: dict[int, int] = {}
             variables = {
                 "ids": [{"gameDomain": gd, "modId": mid} for gd, mid in batch],
-                "requirementsCount": self._GRAPHQL_REQUIREMENTS_PAGE_SIZE,
+                "requirementsCount": page_size,
                 "requirementsOffset": 0,
             }
             try:
                 resp = self._post_graphql(query, variables,
                                           op="GraphQL batchUpdateCheck",
-                                          session=session)
+                                          session=session, retry_connection=True)
                 if not resp.ok:
                     app_log(f"GraphQL batch update check failed: {resp.status_code}")
                     return results
@@ -2159,6 +2281,8 @@ class NexusAPI:
                     .get("legacyModsByDomain") or {}
                 ).get("nodes") or []
                 for n in nodes:
+                    if not isinstance(n, dict):
+                        continue
                     mid = int(n.get("modId", 0))
                     updated_at = None
                     raw_ts = n.get("updatedAt")
@@ -2171,14 +2295,7 @@ class NexusAPI:
                             pass
                     vua = n.get("viewerUpdateAvailable")
                     ven = n.get("viewerEndorsed")
-                    req_page = (
-                        (n.get("modRequirements") or {})
-                        .get("nexusRequirements") or {}
-                    )
-                    reqs = self._parse_graphql_requirements(
-                        req_page.get("nodes") or [])
-                    requirement_totals[mid] = int(
-                        req_page.get("totalCount") or 0)
+                    total, reqs = requirements_page(n, 0)
                     mcat = n.get("modCategory") or {}
                     cat_id = int(mcat.get("categoryId") or 0) if isinstance(mcat.get("categoryId"), (int, str)) else 0
                     cat_name = (mcat.get("name") or "").strip() if isinstance(mcat.get("name"), str) else ""
@@ -2192,20 +2309,23 @@ class NexusAPI:
                         viewer_update_available=None if vua is None else bool(vua),
                         viewer_endorsed=None if ven is None else bool(ven),
                         requirements=reqs,
+                        requirements_complete=total == len(reqs),
                         category_id=cat_id,
                         category_name=cat_name,
                         uploaded_by=(n.get("uploader") or {}).get("name", "") or "",
                         files=[],  # Mod has no files field in GraphQL; REST used for file checks
                     )
+                    if total is not None:
+                        requirement_totals[mid] = total
 
-                offset = self._GRAPHQL_REQUIREMENTS_PAGE_SIZE
-                while any(total > offset
-                          for total in requirement_totals.values()):
+                offset = page_size
+                while any(total > offset and len(results[mid].requirements) == offset
+                          for mid, total in requirement_totals.items()):
                     variables["requirementsOffset"] = offset
                     resp = self._post_graphql(
                         query, variables,
                         op="GraphQL batchUpdateCheck requirements page",
-                        session=session)
+                        session=session, retry_connection=True)
                     if not resp.ok:
                         app_log("GraphQL batch requirements page failed: "
                                 f"{resp.status_code}")
@@ -2222,18 +2342,18 @@ class NexusAPI:
                         .get("legacyModsByDomain") or {}
                     ).get("nodes") or []
                     for page_node in page_nodes:
+                        if not isinstance(page_node, dict):
+                            continue
                         page_mid = int(page_node.get("modId", 0))
                         info = results.get(page_mid)
-                        if info is None:
+                        if (info is None or info.requirements_complete
+                                or len(info.requirements) != offset):
                             continue
-                        req_page = (
-                            (page_node.get("modRequirements") or {})
-                            .get("nexusRequirements") or {}
-                        )
-                        info.requirements.extend(
-                            self._parse_graphql_requirements(
-                                req_page.get("nodes") or []))
-                    offset += self._GRAPHQL_REQUIREMENTS_PAGE_SIZE
+                        total, reqs = requirements_page(page_node, offset)
+                        if total is not None and total == requirement_totals.get(page_mid):
+                            info.requirements.extend(reqs)
+                            info.requirements_complete = len(info.requirements) == total
+                    offset += page_size
             except Exception as exc:
                 app_log(f"GraphQL batch update check error: {exc}")
             return results
@@ -2573,7 +2693,7 @@ class NexusAPI:
             parse_started = time.perf_counter() if perftrace.is_enabled() else 0.0
             data = resp.json()
             if "errors" in data:
-                raise NexusAPIError(
+                raise NexusResponseError(
                     f"GraphQL error: {data['errors'][0].get('message', 'unknown')}"
                 )
             nodes = data.get("data", {}).get("mods", {}).get("nodes", [])
@@ -2752,7 +2872,7 @@ class NexusAPI:
             parse_started = time.perf_counter() if perftrace.is_enabled() else 0.0
             data = resp.json()
             if "errors" in data:
-                raise NexusAPIError(
+                raise NexusResponseError(
                     f"GraphQL error: {data['errors'][0].get('message', 'unknown')}"
                 )
             nodes = data.get("data", {}).get("mods", {}).get("nodes", [])

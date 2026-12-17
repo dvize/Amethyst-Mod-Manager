@@ -453,6 +453,7 @@ The response describes the protocol and available features:
         "credentials_exposed": false,
         "download_modes": ["premium", "nxm"],
         "catalogue": {
+          "gallery": true,
           "query_modes": ["browse", "name", "author", "uploader_id", "trending"],
           "sorts": ["downloads", "endorsements", "created", "updated"],
           "maximum_page_size": 50,
@@ -622,6 +623,7 @@ The response describes the protocol and available features:
         "nexus.mods.filters.start",
         "nexus.mods.search.start",
         "nexus.mods.get.start",
+        "nexus.mods.gallery.start",
         "nexus.mods.files.start",
         "nexus.files.get.start",
         "nexus.download.start",
@@ -920,6 +922,7 @@ Result schemas allow additional properties for compatible additions.
 | `nexus.mods.filters.start` | `game` string, `domain` string (optional) | Fetch category and tag facets for Nexus catalogue queries. |
 | `nexus.mods.search.start` | `game` string plus query options | Browse or search the paged Nexus mod catalogue. |
 | `nexus.mods.get.start` | `game` string, `mod_id` integer, `domain` string (optional) | Fetch one Nexus mod by exact ID. |
+| `nexus.mods.gallery.start` | `game` string, `mod_id` integer, `domain` string and `include_adult` boolean (optional) | Fetch the ordered image gallery for one Nexus mod. |
 | `nexus.mods.files.start` | `game` string, `mod_id` integer, `domain` string (optional) | Fetch the files and update chain for one Nexus mod. |
 | `nexus.files.get.start` | `game` string, `mod_id` integer, `file_id` integer, `domain` string (optional) | Fetch one exact Nexus file. |
 | `nexus.download.start` | `game` string plus either exact IDs or `nxm_url` string | Download one Nexus archive into Amethyst's managed game cache. |
@@ -989,7 +992,7 @@ Result schemas allow additional properties for compatible additions.
 | `wine.prefix.repair.start` | `game`, `profile`, `revision`, and either `checks` array or `all:true`; optional boolean `check_proton` | Repair selected failing health checks and verify the live prefix afterward. |
 | `wine.dependencies.list.start` | `game`, `profile` | List shared Wine dependency choices and their state, including components the game does not declare. |
 | `wine.dependencies.install.start` | `game`, `profile`, `revision`, non-empty `dependencies` array, `confirm:true` | Install selected optional dependencies into the selected profile's idle prefix and verify each outcome. |
-| `launch.start` | `game` string, `profile` string | Launch the currently deployed profile through Amethyst's configured router. |
+| `launch.start` | `game` string, `profile` string, optional `target` (`game` or `nvforever`) | Launch the currently deployed profile through Amethyst's configured router, or launch the selected New Vegas profile natively through NVForever. |
 | `launch.stop` | `launch_id` string, `confirm` boolean | Stop a process tree started by the managed launch. |
 | `jobs.get` | `job_id` string | Get the latest job snapshot. |
 | `jobs.list` | `active_only` boolean (optional) | List jobs, newest first. |
@@ -1468,12 +1471,25 @@ handlers. Read `games.custom.schema.get` for the field schema.
 Supply the full definition when saving. Preserve fields outside the requested
 edit. Only `name` and `exe_name` are required when creating; `game_id` is derived
 from the name if omitted. `deploy_type` is `standard`, `root`, or `ue5`.
-`mod_data_path` selects the target subdirectory. The schema describes every
-editor field, including optional arrays and dictionaries. Additional JSON
+`mod_data_path` selects the mods folder for standard deployment or the project
+subfolder for UE5. Root deployment targets the game root. The schema describes
+every editor field, including optional arrays and dictionaries. Additional JSON
 metadata is retained. Paths inside definitions are relative; absolute paths and
 parent traversal are rejected. Installation paths belong in
 `games.configure.start`, which can be called immediately after the definition
 job succeeds. Creating a definition does not configure or deploy the game.
+
+| Optional field | Meaning |
+| --- | --- |
+| `install_required_paths` | Array of files or directories relative to the installation selected during setup. All must exist for the installation to match. |
+| `default_launch_args` | Array of argument tokens, such as `["--mode", "Custom Game"]`. Keep an argument containing spaces in a single array entry. |
+| `preferred_launch_exe` | Game-relative alternate executable to prefer for Play when present. |
+| `framework_launch_exes` | Map of Run menu labels to game-relative executable paths. |
+| `mod_data_root` | With `deploy_type` set to `standard`, resolve `mod_data_path` from the installation (`game`, default) or the configured Wine/Proton prefix (`prefix`). Prefix deployments use physical deployment and require a subfolder inside the prefix. |
+| `mod_data_created_on_deploy` | Allow the mod folder to be absent at setup. Standard deployment creates it when needed. |
+
+See the [BaseGame property reference](manager-plugins.md#basegame-property-reference)
+for the settings available to Python game handlers.
 
 For edits, read `games.custom.get` and pass `game` to both save calls. Keep the
 existing `game_id`. Use the plan's normalized definition and revision in the
@@ -4207,6 +4223,21 @@ structured final errors. Expected Nexus errors include
 `nexus_not_authenticated`, `nexus_auth_expired`, `nexus_auth_unavailable`,
 `nexus_rate_limited`, and `nexus_request_failed`.
 
+Request the image gallery when a user opens it:
+
+```json
+{"jsonrpc":"2.0","id":"nexus-gallery","method":"nexus.mods.gallery.start","params":{"game":"cyberpunk_2077","mod_id":6198}}
+```
+
+The result includes `domain`, `mod_id`, `adult_content`, `blurred`,
+`rate_limits`, and an ordered `images` array. Entries provide `title`,
+`thumbnail_url`, `preview_url`, and `full_url` when available. The primary image
+appears first, followed by the gallery order. Clients can fetch those image
+URLs directly. `include_adult` defaults to `false`. Nexus account visibility and
+blur preferences apply when it is `true`. A hidden or empty gallery can return
+an empty `images` array, and Nexus access errors retain their HTTP status in
+the job error details. A blurred image has a `null` `full_url`.
+
 Download an exact file by ID:
 
 ```json
@@ -6019,6 +6050,61 @@ with `launch_requires_deployment` when the game is restored, or
 deploys implicitly; this keeps a launch request from unexpectedly performing a
 large filesystem mutation.
 
+### NVForever on Linux
+
+`tools.list` advertises the NVForever workflow for Fallout New Vegas on Linux x86-64.
+Use the game ID returned by `games.list` and the profile name returned by `profiles.list`.
+
+| Method | Parameters | Result |
+| --- | --- | --- |
+| `tools.nvforever.get` | `game`, `profile` | Installed version and paths to the engine application folder, profile home, INI, saves, and logs. |
+| `tools.nvforever.releases.start` | `game`, optional `include_prereleases` (default `true`) | A job returning the installed version and compatible GitHub release tags, newest first. |
+| `tools.nvforever.install.start` | `game`, `profile`, `confirm:true`, optional `tag` or absolute `archive_path`, optional `include_prereleases` for GitHub | A cancellable install or update job. GitHub installs default to the newest matching release and verify its published SHA-256. A local archive uses the same Linux bundle checks and recoverable installer. |
+| `tools.nvforever.display.get` | `game`, `profile` | Effective INI values, shared values, supported choices, defaults, and the revision for this profile. |
+| `tools.nvforever.display.set.start` | `game`, `profile`, `revision`, `changes` | Save the supplied INI keys as defaults shared by this New Vegas instance. The values apply to the selected profile's INI at launch. |
+
+Display values are strings in NVForever's INI format, for example
+`{"borderless":"0","resolution":"1280x800;desktop","display-sync":"vsync","frame-cap":"60"}`.
+Pass the revision from `tools.nvforever.display.get` for the same profile.
+
+```json
+{"jsonrpc":"2.0","id":"launch-nvforever","method":"launch.start","params":{"game":"FalloutNV","profile":"default","target":"nvforever"}}
+```
+
+The NVForever target stages a private, read-only view using the selected profile's
+mod files and load order. It can start directly from a restored game and coexists
+with a regular New Vegas deployment. New NVForever saves remain in the selected
+profile's NVForever home. In Flatpak, the engine runs on the host and needs access
+to the configured game, staging, and linked mod paths.
+
+The export uses `plugins.txt` to select active plugins and includes present vanilla
+masters and DLC. It uses `archives.txt` or the enabled profile INIs' `SArchiveList`
+for explicit BSA ordering and adds any missing base-game archives before the
+configured entries. NVForever still discovers archives attached to active
+plugins. Amethyst copies the enabled profile INIs into the temporary view so mod
+scripts can read them. Engine display and controls use `NVForever.ini`.
+
+When `TaleOfTwoWastelands.esm` is active, Amethyst fills in the TTW New Game
+quest and intro settings in that profile's `NVForever.ini`. Explicit overrides
+in `NVForever.ini` take precedence.
+
+For a Steam shortcut, select NVForever beside **Play**, then choose **Steam
+launch command** in its menu. In Steam, browse to the generated script when
+adding a non-Steam game and leave forced compatibility off. The script pins
+the selected game instance and profile and uses its current mod list and load
+order. Amethyst's CLI stays open for the game session without opening the
+manager window. If another Amethyst process has the catalog open, NVForever
+prepares the launch from a private catalog snapshot. The equivalent CLI arguments are
+`launch FalloutNV --profile default --target nvforever`.
+
+If Steam itself is installed as a Flatpak, it needs read access to the generated
+shortcut folder and permission to run the host CLI through `flatpak-spawn`.
+With the default shortcut location, those permissions can be granted with
+`flatpak override --user --filesystem="$HOME/Games/Amethyst/launchers:ro" --talk-name=org.freedesktop.Flatpak com.valvesoftware.Steam`.
+Restart Steam after changing its permissions.
+
+### Monitoring and stopping a launch
+
 `launch.start` returns both its normal job snapshot and a separate `launch`
 snapshot with an opaque `id`. A successful job means the existing router
 dispatched a process or launcher hand-off. The game lifecycle continues after
@@ -6030,7 +6116,8 @@ that job completes, so poll it separately:
 
 Launch states are `starting`, `running`, `stopping`, `stopped`, `finished`, and
 `failed`. `active` covers the first three. `stop_supported` becomes true once
-Amethyst has a scoped process identity it can stop. The snapshot also includes
+Amethyst can cancel NVForever preparation or has a scoped process identity it
+can stop. The snapshot also includes
 timestamps, a monotonic `sequence`, a structured `error`, and the newest 200
 launch log records. A launcher fallback or an immediately exiting game can
 change the launch to `failed` after the dispatch job has succeeded, so continue

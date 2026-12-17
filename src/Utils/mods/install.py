@@ -30,7 +30,10 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from Utils.archives.budget import ArchiveProbe, probe_archive
-from Utils.archives.identify import TAR_TYPES, identify_archive, may_be_zip
+from Utils.archives.identify import ArchiveType, TAR_TYPES, identify_archive, may_be_zip
+from Utils.diagnostics.crash_reports import (
+    Failure, built_in_component, mark_reporting_stage, report_failure, reporting_workflow,
+)
 from Utils.downloads.resources import current_work, time_phase
 from Utils.archives.process import (
     extract_zip_member, failure_kind, run_extractor as _run_extractor_cancellable,
@@ -1267,20 +1270,23 @@ def _extract_archive(archive_path: str, dest_dir: str, log_fn: LogFn,
             return False
         return True
 
+    def _extract_tar(source) -> bool:
+        if _low_prio:
+            code, error, killed = run_python_extractor(
+                "tar", source, dest_dir, cancel, low_priority=True)
+            if killed:
+                log_fn("Extraction cancelled (tarfile worker terminated).")
+                return False
+            if code:
+                raise RuntimeError(error)
+        else:
+            with tarfile.open(source, "r:*") as tf:
+                tf.extractall(dest_dir, filter="data")
+        return not _cancelled()
+
     if archive_type in TAR_TYPES:
         try:
-            if _low_prio:
-                code, error, killed = run_python_extractor(
-                    "tar", archive_path, dest_dir, cancel, low_priority=True)
-                if killed:
-                    log_fn("Extraction cancelled (tarfile worker terminated).")
-                    return False
-                if code:
-                    raise RuntimeError(error)
-            else:
-                with tarfile.open(archive_path, "r:*") as tf:
-                    tf.extractall(dest_dir, filter="data")
-            if _cancelled():
+            if not _extract_tar(archive_path):
                 return False
             log_fn("Extracted with tarfile.")
             return _ok()
@@ -1345,12 +1351,29 @@ def _extract_archive(archive_path: str, dest_dir: str, log_fn: LogFn,
             log_fn("Extraction cancelled (7z terminated).")
             return False
         if rc == 0:
-            log_fn("Extracted with 7z.")
-            return _ok()
-        _note(err)
-        log_fn(f"7z failed ({err.strip()}).")
-        if not _retry(err, rc, _7z):
-            return False
+            try:
+                if archive_type in TAR_TYPES and archive_type != ArchiveType.TAR:
+                    entries = list(destination.iterdir())
+                    if (len(entries) == 1 and not entries[0].is_symlink() and entries[0].is_file()
+                            and identify_archive(entries[0]) == ArchiveType.TAR):
+                        with tempfile.TemporaryDirectory(prefix="amethyst-inner-tar-", dir=destination.parent) as temp:
+                            inner = entries[0].rename(Path(temp) / entries[0].name)
+                            if not _extract_tar(inner):
+                                return False
+                        log_fn("Unpacked the inner tar after 7z decompression.")
+            except (OSError, RuntimeError, tarfile.TarError) as exc:
+                _note(exc)
+                log_fn(f"7z output could not be fully extracted ({exc}).")
+                if not _retry(exc):
+                    return False
+            else:
+                log_fn("Extracted with 7z.")
+                return _ok()
+        else:
+            _note(err)
+            log_fn(f"7z failed ({err.strip()}).")
+            if not _retry(err, rc, _7z):
+                return False
     if _cancelled():
         return False
     unrar = shutil.which("unrar") if archive_type.value == "rar" else None
@@ -2109,6 +2132,7 @@ def fix_flat_staging_folders(
 
 
 @install_hooks
+@reporting_workflow("mod_install")
 def finish_install(prepared: "PreparedInstall", fomod_selections, *,
                    log_fn: LogFn, progress_fn: Optional[ProgressFn] = None,
                    on_exists=None, bain_selections=None, bundle_selected=None,
@@ -2138,6 +2162,7 @@ def finish_install(prepared: "PreparedInstall", fomod_selections, *,
     prepared._version_change_dest = None
     prepared._install_created = None
     token = _install_stop.set(cancel)
+    mark_reporting_stage("stage_mod_files")
 
     def preserve_existing(dest_root):
         nonlocal backup_root, previous_root
@@ -2231,6 +2256,7 @@ def finish_install(prepared: "PreparedInstall", fomod_selections, *,
                     except Exception as exc:
                         log_fn(f"Plugin installer catalog rollback failed: {exc}")
             if previous_root is not None and not succeeded:
+                mark_reporting_stage("restore_previous_install")
                 try:
                     if previous_root.exists():
                         shutil.rmtree(previous_root)
@@ -2245,6 +2271,9 @@ def finish_install(prepared: "PreparedInstall", fomod_selections, *,
                     _update_indexes(prepared.game, prepared.profile_dir,
                                     previous_root.name, previous_root, log_fn)
                 except OSError as exc:
+                    report_failure(Failure.MOD_INSTALL_STATE,
+                                   component=built_in_component(prepared.game, "Games"),
+                                   reason="rollback_failed", error=exc)
                     raise InstallRollbackError(
                         f"Could not restore '{previous_root}'; previous files "
                         f"are preserved at '{backup_root / 'mod'}': {exc}",
@@ -2329,9 +2358,20 @@ def _finish_install(prepared, fomod_selections, *, log_fn,
     from Utils.mods.copy import resolve_target_staging
     staging_root = Path(resolve_target_staging(p.game, p.profile_dir))
     staging_root.mkdir(parents=True, exist_ok=True)
-    dest_root = staging_root / p.mod_name
     from Utils.mods.links import require_local_mod
-    require_local_mod(staging_root, p.profile_dir, p.mod_name)
+
+    def resolve_destination(name):
+        target = staging_root / name
+        if not target.exists() and not target.is_symlink():
+            matches = [child for child in staging_root.iterdir()
+                       if child.name.casefold() == name.casefold()
+                       and (child.is_dir() or child.is_symlink())]
+            if len(matches) > 1:
+                raise ValueError(f"Multiple mod folders match '{name}'. Use the exact folder name.")
+            if matches:
+                target = matches[0]
+        require_local_mod(staging_root, p.profile_dir, target.name)
+        return target
 
     def _pp(done, total, phase=None):
         if progress_fn is not None:
@@ -2341,10 +2381,14 @@ def _finish_install(prepared, fomod_selections, *, log_fn,
     # own loop (the single-mod exists-prompt below is keyed on the archive name,
     # which never becomes a mod folder for this shape).
     if p.is_multi_mod():
+        require_local_mod(staging_root, p.profile_dir, p.mod_name)
         return _install_multi_mod(
             p, log_fn, _pp,
             preserve_position=not interactive,
             on_exists=on_exists if not interactive else None)
+
+    dest_root = resolve_destination(p.mod_name)
+    p.mod_name = dest_root.name
 
     # Reinstall/update of an RE bundle: carry the user's saved option selection
     # (and order) onto the freshly detected spec before the folder is wiped -
@@ -2417,9 +2461,8 @@ def _finish_install(prepared, fomod_selections, *, log_fn,
                         conflict = True
                         continue
                     new_name = validate_mod_folder_name(new_name)
-                    p.mod_name = new_name
-                    dest_root = staging_root / p.mod_name
-                    require_local_mod(staging_root, p.profile_dir, p.mod_name)
+                    dest_root = resolve_destination(new_name)
+                    p.mod_name = dest_root.name
                     # Loop: if the new name is ALSO taken, re-prompt (conflict).
                     conflict = dest_root.exists()
                     # rename installs as a NEW mod (no position preserve).
@@ -2666,9 +2709,6 @@ def _finish_install(prepared, fomod_selections, *, log_fn,
             p._on_catalogued(p.mod_name)
         except Exception:
             pass
-    # Stamp missing-requirements + endorsed flags now (one GraphQL call, no
-    # rate-limit cost) so the modlist flags appear immediately without pressing
-    # "Check updates".
     _check_nexus_flags_after_install(p.game, p.mod_name, log_fn,
                                      profile_dir=p.profile_dir)
     record_download_install(
@@ -2796,6 +2836,7 @@ def _archive_lists_fomod_config(archive_path: str) -> bool:
         archive_path, inspect_members=True).has_fomod_config
 
 
+@reporting_workflow("collection_mod_install")
 def install_collection_archive(
         archive_path: str, game, profile_dir: Path, *,
         log_fn: LogFn, progress_fn: Optional[ProgressFn] = None,
@@ -3721,7 +3762,8 @@ def _write_install_meta(dest_root: Path, archive: Path, game, log_fn: LogFn,
         from Utils.bsa.packing_meta import clear_packing_state
         clear_packing_state(dest_root)
         from Nexus.nexus_meta import (
-            write_meta, resolve_nexus_meta_for_archive_domains, NexusModMeta)
+            NexusModMeta, normalise_game_domain,
+            resolve_nexus_meta_for_archive_domains, write_meta)
         if prebuilt_meta is None and plugin_source is not None:
             fields = plugin_source["metadata"]
             prebuilt_meta = NexusModMeta(version=fields.get("version", ""), author=fields.get("author", ""),
@@ -3758,6 +3800,14 @@ def _write_install_meta(dest_root: Path, archive: Path, game, log_fn: LogFn,
             meta.collection_ownership = carry_ownership(previous_meta, meta)
             meta.mmb_custom_url = previous_meta.mmb_custom_url
             meta.install_random = previous_meta.install_random
+            if (meta.mod_id > 0 and meta.file_id > 0
+                    and meta.mod_id == previous_meta.mod_id
+                    and meta.file_id == previous_meta.file_id
+                    and normalise_game_domain(meta.game_domain)
+                    == normalise_game_domain(previous_meta.game_domain)):
+                meta.requirements_state = previous_meta.requirements_state
+                meta.nexus_requirements = previous_meta.nexus_requirements
+                meta.missing_requirements = previous_meta.missing_requirements
         if install_random:
             meta.install_random = install_random
         if not getattr(meta, "installed", ""):
@@ -3807,23 +3857,7 @@ def _write_install_meta(dest_root: Path, archive: Path, game, log_fn: LogFn,
 
 def _check_nexus_flags_after_install(game, mod_names, log_fn: LogFn,
                                      profile_dir: "Path | None" = None) -> None:
-    """Stamp the freshly installed mod(s)' missing requirements + endorsed flag.
-
-    Both come from a SINGLE Nexus GraphQL v2 request (``modRequirements`` +
-    ``viewerEndorsed``) via ``graphql_mod_update_info_batch``, which does NOT
-    consume the REST hourly rate limit - so this runs on every install at zero
-    rate-limit cost. Results are written to each mod's ``missingRequirements``
-    and ``endorsed`` meta.ini fields, the same fields the "Check updates" flow
-    populates and the modlist UI already reads, so the warning/★ flags appear
-    immediately without the user pressing Check updates.
-
-    *mod_names* is a single folder name or an iterable of them - multi-mod
-    archives pass every installed name at once so the staging scan and the
-    GraphQL request happen once per archive, not once per mod.
-
-    Best-effort: offline / not-logged-in / any failure is swallowed - this must
-    never break or delay a successful install.
-    """
+    """Refresh requirement and endorsement metadata without failing the install."""
     try:
         names = {mod_names} if isinstance(mod_names, str) else set(mod_names)
         if not names:
@@ -3842,7 +3876,7 @@ def _check_nexus_flags_after_install(game, mod_names, log_fn: LogFn,
         except Exception:
             return
         from Nexus.nexus_meta import (
-            normalise_game_domain, scan_installed_mods, read_meta, write_meta)
+            normalise_game_domain, scan_installed_mods, read_meta, set_meta_keys)
         from Nexus.nexus_requirements import check_requirements_from_gql
 
         all_installed = scan_installed_mods(staging_root)
@@ -3864,10 +3898,12 @@ def _check_nexus_flags_after_install(game, mod_names, log_fn: LogFn,
         for domain, domain_mods in by_domain.items():
             # One GraphQL request per Nexus game. Mod ids are only unique
             # inside a domain, so combining these batches would cross-wire ids.
-            gql_info = api.graphql_mod_update_info_batch(
-                [(domain, m.mod_id) for m in domain_mods])
-            if not gql_info:
-                continue
+            try:
+                gql_info = api.graphql_mod_update_info_batch(
+                    [(domain, m.mod_id) for m in domain_mods])
+            except Exception as exc:
+                log_fn(f"Nexus flags could not be fetched for {domain} ({exc}).")
+                gql_info = {}
 
             # A mod that also carries Thunderstore metadata was installed from
             # Thunderstore, whose packages pin their own dependencies - the
@@ -3903,10 +3939,16 @@ def _check_nexus_flags_after_install(game, mod_names, log_fn: LogFn,
                 if meta_path.is_file():
                     meta = read_meta(meta_path)
                     if meta.endorsed != bool(ven):
-                        meta.endorsed = bool(ven)
-                        write_meta(meta_path, meta)
+                        set_meta_keys(meta_path, {"endorsed": "true" if ven else "false"})
     except Exception as exc:
         log_fn(f"Nexus flag check after install skipped ({exc}).")
+
+
+def check_nexus_flags_after_install(game, mod_names, log_fn: LogFn,
+                                    profile_dir: "Path | None" = None) -> None:
+    """Public entry point for the Nexus post-link requirement/endorsement stamp."""
+    return _check_nexus_flags_after_install(game, mod_names, log_fn,
+                                            profile_dir=profile_dir)
 
 
 @time_phase("indexing")
@@ -3934,6 +3976,7 @@ def _add_to_modlist(profile_dir: Path, mod_name: str, log_fn: LogFn,
     except Exception:
         default_enabled = True
     modlist_path = profile_dir / "modlist.txt"
+    mark_reporting_stage("update_modlist")
     try:
         if preserve_position:
             # Replacing an existing mod - keep its load-order position and its
@@ -3953,6 +3996,8 @@ def _add_to_modlist(profile_dir: Path, mod_name: str, log_fn: LogFn,
     except Exception as exc:
         log_fn(f"modlist update failed for '{mod_name}' in {modlist_path} "
                f"({exc}).")
+        report_failure(Failure.MOD_INSTALL_STATE, reason="modlist_write_failed", stage="update_modlist",
+                       step="write_modlist", error=exc)
         return
     # The write reported success, so a missing entry here means another writer
     # clobbered it or we wrote a path nothing else reads. Silent when healthy.
@@ -3961,6 +4006,8 @@ def _add_to_modlist(profile_dir: Path, mod_name: str, log_fn: LogFn,
         if mod_name not in {e.name for e in read_modlist(modlist_path)}:
             log_fn(f"WARNING: '{mod_name}' was written to {modlist_path} but "
                    f"is not there on read-back - concurrent overwrite?")
+            report_failure(Failure.MOD_INSTALL_STATE, reason="modlist_entry_missing", stage="update_modlist",
+                           step="verify_modlist_entry")
     except Exception:
         pass
 

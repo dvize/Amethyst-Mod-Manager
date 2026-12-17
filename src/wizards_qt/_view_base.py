@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QStackedWidget,
 )
 
+from Utils.diagnostics.crash_reports import mark_reporting_stage, record_reporting_warning, reporting_operation
 from gui_qt.runtime.safe_emit import safe_emit
 from gui_qt.appearance.theme import (
     active_palette, _c, button_qss, close_button, ok_text, err_text, warn_text,
@@ -515,19 +516,25 @@ class WizardViewBase(QWidget):
         archive, game = self._archive_path, self._game
         self._set_status(self._extract_status, self.tr("Extracting…"))
 
+        @reporting_operation("wizard_install")
         def worker():
             import shutil
             from Utils.wizards.archives import extract_archive
             from Utils.bethesda.xedit import applications_dir, flatten_subdirs
+            phase = ""
             try:
                 if archive is None or not archive.is_file():
                     raise RuntimeError(self.tr("Archive not found."))
+                phase = "extract"
+                mark_reporting_stage(phase)
                 dest = applications_dir(game, app_dir)
                 dest.mkdir(parents=True, exist_ok=True)
                 safe_emit(self._extract_status_sig,
                           self.tr("Extracting {0}…").format(archive.name), "")
                 self._log(f"{tool_label} Wizard: extracting {archive.name} → {dest}")
                 paths = extract_archive(archive, dest)
+                phase = "archive_layout"
+                mark_reporting_stage(phase)
                 file_count = len([p for p in paths if p.is_file()])
                 self._log(f"{tool_label} Wizard: extracted {file_count} file(s).")
                 if marker:
@@ -566,6 +573,11 @@ class WizardViewBase(QWidget):
                           ok_text())
                 safe_emit(self._extract_done_sig, True)
             except Exception as exc:
+                if phase:
+                    from Utils.diagnostics.crash_reports import Failure, built_in_component, report_failure
+                    record_reporting_warning("Wizard extraction failed", exc)
+                    report_failure(Failure.WIZARD_INSTALL, component=built_in_component(self, "wizards_qt"),
+                                   reason=phase)
                 safe_emit(self._extract_status_sig,
                           self.tr("Error: {0}").format(exc), err_text())
                 self._log(f"{tool_label} Wizard: extract error: {exc}")
@@ -595,6 +607,7 @@ class WizardViewBase(QWidget):
         done_sig(bool) and optional progress_sig(int 0-100)."""
         game = self._game
 
+        @reporting_operation("wizard_install")
         def worker():
             import tempfile
             from Utils.ca_bundle import download_file
@@ -602,10 +615,14 @@ class WizardViewBase(QWidget):
                 extract_archive, fetch_latest_github_asset,
             )
             from Utils.bethesda.xedit import applications_dir, flatten_subdirs
+            phase = "release_lookup"
+            mark_reporting_stage(phase)
             try:
                 safe_emit(status_sig,
                           self.tr("Fetching latest release from GitHub…"), "")
                 tag, dl_url = fetch_latest_github_asset(api_url, keywords)
+                phase = "download"
+                mark_reporting_stage(phase)
                 safe_emit(status_sig,
                           self.tr("Downloading {0}…").format(tag), "")
                 self._log(f"{tool_label} Wizard: downloading {tag} from {dl_url}")
@@ -624,12 +641,16 @@ class WizardViewBase(QWidget):
                 if progress_sig is not None:
                     safe_emit(progress_sig, 100)
                 safe_emit(status_sig, self.tr("Extracting…"), "")
+                phase = "extract"
+                mark_reporting_stage(phase)
 
                 dest = applications_dir(game, app_dir)
                 dest.mkdir(parents=True, exist_ok=True)
                 paths = extract_archive(tmp_path, dest)
                 tmp_path.unlink(missing_ok=True)
 
+                phase = "archive_layout"
+                mark_reporting_stage(phase)
                 file_count = len([p for p in paths if p.is_file()])
                 flatten_subdirs(dest, exe_name)
                 if not (dest / exe_name).is_file():
@@ -644,6 +665,10 @@ class WizardViewBase(QWidget):
                           ok_text())
                 safe_emit(done_sig, True)
             except Exception as exc:
+                from Utils.diagnostics.crash_reports import Failure, built_in_component, report_failure
+                record_reporting_warning("Wizard installation failed", exc)
+                report_failure(Failure.WIZARD_INSTALL, component=built_in_component(self, "wizards_qt"),
+                               reason=phase)
                 safe_emit(status_sig,
                           self.tr("Error: {0}").format(exc), err_text())
                 self._log(f"{tool_label} Wizard: download error: {exc}")

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time as _startup_time
 from collections import deque
 from pathlib import Path
@@ -82,6 +83,11 @@ if _MODULE_STARTUP_TIMING is not None:
 # build). safe_print swallows stream errors; the text is mirrored to the GUI
 # log anyway. Shadowing the builtin makes every print(...) below crash-proof.
 from Utils.app_log import safe_print as print  # noqa: A004
+from Utils.diagnostics.crash_reports import (
+    mark_reporting_stage, record_reporting_warning, reporting_log, reporting_operation,
+    reporting_snapshot,
+)
+from Utils.diagnostics.report_logs import classify_log_line
 
 # Qt's "no maximum" sentinel. PySide6 doesn't export QWIDGETSIZE_MAX, so undoing
 # a setFixedSize/setFixedWidth means writing the value out.
@@ -298,7 +304,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
     # Carries (generation, ConflictData) from a worker thread to the UI thread
     # (queued connection - thread-safe). See _rebuild_conflicts_async.
     _conflicts_ready = Signal(int, object)
-    _conflicts_failed = Signal(int, object)
+    _conflicts_failed = Signal(int, object, object)
     _filegraph_progress = Signal(int, object)
     _filegraph_finished = Signal(int)
     # (generation, list[FrameworkStatus]) from the framework-detect worker -
@@ -339,11 +345,6 @@ class MainWindow(QMainWindow, PluginPanelControls):
     _proton_done = Signal(str, bool)           # (title, success)
     _nif_archive_ready = Signal(int, object, object)  # gen, bytes|None, context
     _downloads_nexus_ready = Signal(object, object, object)
-    # Nexus validate() worker → UI thread (username or None).
-    _nexus_validated = Signal(object)          # (username str | None)
-    # Saved-login initialization worker → UI thread (result dict). Importing
-    # OAuth/keyring support probes DBus and must not hold up the first paint.
-    _nexus_api_initialized = Signal(object)
     # LOOT Sort Plugins worker → UI thread (SortResult | None on error).
     _sort_plugins_ready = Signal(object)
     # LOOT record-overlap worker → UI thread: (target plugin name,
@@ -365,9 +366,6 @@ class MainWindow(QMainWindow, PluginPanelControls):
     _requirements_saved = Signal(object)
     # Filter-data disk scan worker → UI thread (gen, payload dict | None).
     _filter_data_ready = Signal(int, object)
-    # Nexus OAuth client (background thread) → UI thread.
-    # (kind, payload): kind in {"token","error","status"}.
-    _oauth_event = Signal(str, object)
     # Check-for-updates worker → UI thread ((updates, missing) | None on error).
     _updates_ready = Signal(object)
     # App self-update check worker → UI thread
@@ -457,8 +455,6 @@ class MainWindow(QMainWindow, PluginPanelControls):
     # NXM link received from a second instance via the IPC socket (fires on a
     # worker thread → marshal to the UI thread). Also used for --nxm at startup.
     _nxm_received = Signal(str)
-    # NXM download worker → UI thread: (DownloadResult, mod_info, file_info).
-    _nxm_download_done = Signal(object)
     _wabbajack_link_resolved = Signal(object)
     _resumable_download_done = Signal(object)
     # ror2mm:// or gale:// install link received from a second instance (worker
@@ -479,6 +475,8 @@ class MainWindow(QMainWindow, PluginPanelControls):
     _ts_updates_ready = Signal(object)
     # Manifest-identify worker → UI thread: (results|None, toast).
     _ts_identify_ready = Signal(object)
+    # Batch installed-source identify worker → UI thread: (rows|None, toast, origin).
+    _batch_identify_ready = Signal(object)
     # Post-install auto-identify → UI thread: [(mod_name, package_id, version)].
     _ts_auto_identified = Signal(object)
 
@@ -558,6 +556,15 @@ class MainWindow(QMainWindow, PluginPanelControls):
         self._nif_archive_ready.connect(self._on_nif_archive_ready)
         self._downloads_nexus_ready.connect(self._on_downloads_nexus_ready)
         self._downloads_nexus_job = None
+        self._archive_actions = None
+        from gui_qt.nexus.connection import NexusConnection
+        self._nexus_galleries = None
+        self._nexus_connection = NexusConnection(
+            self, notify=self._notify, log=self._append_log, startup_timing=startup_timing)
+        self._nexus_connection.api_changed.connect(self._on_nexus_api_changed)
+        self._nexus_connection.username_changed.connect(self._on_nexus_username_changed)
+        self._nexus_connection.link_ready.connect(self._process_nxm_link)
+        self._nexus_connection.signed_in.connect(self._on_nexus_signed_in)
         from gui_qt.runtime.worker import LatestWorker
         self._nif_archive_jobs = LatestWorker("nif-archive-read")
         self._nif_open_gen = 0
@@ -880,22 +887,6 @@ class MainWindow(QMainWindow, PluginPanelControls):
         from gui_qt.runtime.shortcuts import register_shortcuts
         register_shortcuts(self)
 
-        # Connect to Nexus (if logged in) so the footer can show the username +
-        # rate limits; validate runs on a worker so startup isn't blocked.  The
-        # saved-session worker itself is held until the populated window is
-        # revealed: importing OAuth/keyring/HTTP modules off-thread can still
-        # contend for the GIL with Qt's first layout and paint callbacks.
-        self._nexus_api = None
-        self._nexus_api_init_running = False
-        self._nexus_api_init_deferred = True
-        self._nexus_api_initialized.connect(self._on_nexus_api_initialized)
-        self._nexus_validated.connect(self._on_nexus_validated)
-        # Live OAuth login client while a browser login is in flight (kept so the
-        # "Paste login code" fallback can feed its session). None when idle.
-        self._oauth_client = None
-        self._nexus_auth_url = ""
-        self._nexus_copy_link_pending = False
-        self._oauth_event.connect(self._on_oauth_event)
         # Check-for-updates: re-entrancy guard + worker→UI signal.
         self._updates_running = False
         self._updates_ready.connect(self._on_updates_ready)
@@ -975,9 +966,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
         # NXM protocol handling: the IPC callback fires on a worker thread, so
         # it emits _nxm_received to hop onto the UI thread. Process a --nxm URL
         # passed on our own command line once the window has finished building.
-        self._nxm_install_queue: list = []
         self._nxm_received.connect(self._receive_nxm)
-        self._nxm_download_done.connect(self._on_nxm_download_done)
         self._wabbajack_link_resolved.connect(self._on_wabbajack_link_resolved)
         self._resumable_download_done.connect(self._on_resumable_download_done)
         self._ror2mm_received.connect(self._receive_ror2mm)
@@ -988,6 +977,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
         self._modl_download_done.connect(self._on_modl_download_done)
         self._ts_updates_ready.connect(self._on_thunderstore_updates_ready)
         self._ts_identify_ready.connect(self._on_thunderstore_identify_ready)
+        self._batch_identify_ready.connect(self._on_batch_identify_ready)
         self._ts_auto_identified.connect(self._on_thunderstore_auto_identified)
         self._handle_nxm_argv()
         self._handle_ror2mm_argv()
@@ -1032,6 +1022,9 @@ class MainWindow(QMainWindow, PluginPanelControls):
         if not load_onboarding_complete() and configured == 0:
             self._queue_startup_deferred(
                 "Open first-run onboarding", self._open_onboarding_tab)
+        else:
+            self._queue_startup_deferred(
+                "Show diagnostic reporting notice", self._show_reporting_notice)
 
         # Warn if any game handler failed to load. A broken handler used to make
         # its game silently vanish from the list, which users mistook for the
@@ -1064,10 +1057,10 @@ class MainWindow(QMainWindow, PluginPanelControls):
         # short grace period so it can never hang on screen.
         if self._splash is not None:
             QTimer.singleShot(4000, self._dismiss_splash)
-        elif self._nexus_api_init_deferred:
+        elif self._nexus_connection.restore_deferred:
             # A failed/disabled splash has no reveal callback to launch this.
             self._queue_startup_deferred(
-                "Start saved Nexus-login worker", self._start_nexus_api_init)
+                "Start saved Nexus-login worker", self._nexus_connection.start_saved_login)
         if startup_timing is not None:
             startup_timing.record(
                 "Register shortcuts and deferred services",
@@ -1179,12 +1172,12 @@ class MainWindow(QMainWindow, PluginPanelControls):
                     category="UI wait")
             timing.record("Reveal window and dismiss splash",
                           phase_started=phase_started, category="UI")
-        if getattr(self, "_nexus_api_init_deferred", False):
+        if self._nexus_connection.restore_deferred:
             # Start on the following turn so OAuth/keyring imports cannot
             # compete with the native events that make the window visible.
             self._queue_startup_deferred(
                 "Start saved Nexus-login worker after reveal",
-                self._start_nexus_api_init,
+                self._nexus_connection.start_saved_login,
                 wait_label="Settle first visible window events")
 
     def _start_gl_probe(self):
@@ -1573,22 +1566,30 @@ class MainWindow(QMainWindow, PluginPanelControls):
                 lower = lower - {OVERWRITE_NAME}
                 higher = higher | {OVERWRITE_NAME}
             mv.model().set_highlights(higher=higher, lower=lower)
-            # Plugins panel: orange the selected mods' plugins. Green/red is
-            # applied ONLY for BSA conflicts (Tk parity) - loose-file conflicts
-            # do NOT colour plugins - and only to plugins that own a BSA.
-            cd = self._conflict_data
-            owner = cd.plugin_owner if cd else {}
-            bsa_higher, bsa_lower = mv.bsa_conflict_partners(names)
-            pv.set_highlight_from_mods(
-                names, bsa_higher, bsa_lower, owner,
-                archive_plugin_stems=(
-                    cd.archive_plugin_stems if cd is not None else {}))
+            self._set_mod_plugin_highlights(mv, names)
             # Picking a mod clears any plugin selection (mutual exclusivity).
             pv.clearSelection()
             # Feed the Mod Files tab the single selected mod (real mods only).
             self._update_mod_files_selection(names)
         finally:
             self._xpanel_busy = False
+
+    def _set_mod_plugin_highlights(self, view, names):
+        data = self._conflict_data
+        higher, lower = view.bsa_conflict_partners(names)
+        self._plugin_view.set_highlight_from_mods(
+            names, higher, lower, data.plugin_owner if data else {},
+            archive_plugin_stems=data.archive_plugin_stems if data else {})
+
+    def _refresh_mod_plugin_highlights(self):
+        if (not self._conflict_maps_current
+                or self._plugin_view.selectionModel().hasSelection()
+                or self._req_tab_active()):
+            return
+        view = self._selected_modlist_view()
+        names = view.selected_mod_names()
+        if names:
+            self._set_mod_plugin_highlights(view, names)
 
     def _update_mod_files_selection(self, _names):
         """Show the single selected mod in the Mod Files tab. A separator or a
@@ -2405,12 +2406,12 @@ class MainWindow(QMainWindow, PluginPanelControls):
         if not domains:
             self._notify(self.tr("The selected game has no Nexus Mods domain."), "warning")
             return
-        if getattr(self, "_nexus_api_init_deferred", False):
-            self._start_nexus_api_init()
+        if self._nexus_connection.restore_deferred:
+            self._nexus_connection.start_saved_login()
         api = getattr(self, "_nexus_api", None)
         if api is None:
             message = (self.tr("Nexus login is still loading. Please try again shortly.")
-                       if getattr(self, "_nexus_api_init_running", False)
+                       if self._nexus_connection.restoring
                        else self.tr("Sign in to Nexus Mods to look up this archive."))
             self._notify(message, "warning")
             return
@@ -2476,101 +2477,6 @@ class MainWindow(QMainWindow, PluginPanelControls):
             ListPickerOverlay.show_over(
                 self, self.tr("Choose a Nexus mod page"), items, open_page,
                 select_label=self.tr("Open page"))
-
-    def _on_downloads_remove(self, paths=None, *, view=None):
-        view = view or self._downloads_view
-        paths = view.checked_paths() if paths is None else paths
-        if not paths:
-            return
-        names = [Path(p).name for p in paths]
-
-        def _confirmed(ok):
-            if not ok:
-                return
-            removed = 0
-            for p in paths:
-                try:
-                    Path(p).unlink()
-                    removed += 1
-                except OSError as exc:
-                    print(f"[gui_qt] remove failed: {p}: {exc}", flush=True)
-            self._notify(self.tr("Removed {0} archive(s)").format(removed), "info")
-            if isValid(view):
-                view.clear_checks()
-            self._update_plugin_panel_views("_downloads_view", "refresh")
-
-        from gui_qt.dialogs.confirm import ConfirmOverlay
-        ConfirmOverlay.show_over(
-            self, self.tr("Remove archives"),
-            self.tr("Permanently delete {0} archive(s) from disk?").format(len(paths)),
-            _confirmed, confirm_label=self.tr("Delete"), list_items=names)
-
-    def _on_downloads_move(self, paths=None, *, view=None):
-        """Move the checked archives between the *configured* download locations.
-        Opens a borderless overlay listing those locations (Downloads / Mod
-        Manager cache / extras) rather than a native folder browser."""
-        view = view or self._downloads_view
-        paths = view.checked_paths() if paths is None else paths
-        if not paths:
-            return
-        game_name = getattr(self._gs, "game_name", None)
-        from gui_qt.downloads.move_overlay import MoveDownloadsOverlay
-        MoveDownloadsOverlay.show_over(
-            self, len(paths), game_name,
-            lambda dest: self._move_downloads_to(paths, dest, view=view))
-
-    def _move_downloads_to(self, paths, dest, *, view=None):
-        view = view or self._downloads_view
-        if not dest or not paths:
-            return
-        dest_dir = Path(dest)
-        try:
-            dest_dir.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            self._notify(self.tr("Cannot use that folder: {0}").format(exc), "error")
-            return
-
-        # Anything that would overwrite an existing file at the destination needs
-        # confirmation before we clobber it.
-        clashes = [p for p in paths
-                   if (dest_dir / Path(p).name).exists()
-                   and Path(dest_dir / Path(p).name).resolve() != Path(p).resolve()]
-
-        def _do_move():
-            import shutil
-            moved = 0
-            for p in paths:
-                src = Path(p)
-                target = dest_dir / src.name
-                try:
-                    if src.resolve() == target.resolve():
-                        continue  # already there
-                except OSError:
-                    pass
-                try:
-                    if target.exists():
-                        target.unlink()
-                    shutil.move(str(src), str(target))
-                    moved += 1
-                except OSError as exc:
-                    print(f"[gui_qt] move failed: {p} -> {target}: {exc}", flush=True)
-            self._notify(self.tr("Moved {0} archive(s)").format(moved), "info")
-            if isValid(view):
-                view.clear_checks()
-            self._update_plugin_panel_views("_downloads_view", "refresh")
-
-        if clashes:
-            names = "\n".join(Path(p).name for p in clashes[:20])
-            more = f"\n… and {len(clashes) - 20} more" if len(clashes) > 20 else ""
-            from gui_qt.dialogs.confirm import ConfirmOverlay
-            ConfirmOverlay.show_over(
-                self, self.tr("Overwrite archives"),
-                self.tr("{0} file(s) already exist in that folder and will be "
-                        "overwritten:\n\n").format(len(clashes)) + names + more,
-                lambda ok: _do_move() if ok else None,
-                confirm_label=self.tr("Overwrite"))
-        else:
-            _do_move()
 
     def _left_header(self) -> QWidget:
         # Single row: game/profile selectors, then the mod-action buttons. As a
@@ -2717,10 +2623,6 @@ class MainWindow(QMainWindow, PluginPanelControls):
             ("Nexus", self.tr("Nexus"), "nexus.png", [
                 (self.tr("Open Nexus Mods"), self._open_nexus_browser_tab),
                 (self.tr("Open game on nexus"), self._open_game_on_nexus),
-                None,
-                (self.tr("Login to Nexus"), lambda: self._open_connections("nexus")),
-                (self._nxm_menu_label(), self._nexus_toggle_nxm),
-                (self.tr("Nexus link forwarding…"), self._nexus_link_forwarding),
                 (self.tr("Collections"), [
                     (self.tr("Browse collections…"), self._open_collections_tab),
                     (self.tr("Installed Collections"), self._open_installed_collections_tab),
@@ -2732,6 +2634,12 @@ class MainWindow(QMainWindow, PluginPanelControls):
                     (self.tr("Download Manifest…"),
                      self._download_collection_manifests, "dl_manifest"),
                 ]),
+                None,
+                (self.tr("Login to Nexus"), lambda: self._open_connections("nexus")),
+                (self._nxm_menu_label(), self._nexus_toggle_nxm),
+                (self.tr("Nexus link forwarding…"), self._nexus_link_forwarding),
+                (self.tr("Identify installed mods from supported sources"),
+                 self._identify_installed_sources),
             ]),
             # Shown only for games declaring a thunderstore_community (see
             # _sync_thunderstore_button) - unlike Nexus, most games aren't on
@@ -2748,6 +2656,8 @@ class MainWindow(QMainWindow, PluginPanelControls):
                 None,
                 (self.tr("Identify installed mods"),
                  self._identify_thunderstore_mods),
+                (self.tr("Identify installed mods from supported sources"),
+                 self._identify_installed_sources),
             ]),
             ("Hexium", self.tr("Hexium"), "Hexium.png", [
                 (self.tr("Browse Hexium"), self._open_hexium_browser_tab),
@@ -2756,6 +2666,8 @@ class MainWindow(QMainWindow, PluginPanelControls):
                 (self.tr("Import share code…"), lambda: self._import_thunderstore_share_code(source="hexium")),
                 None,
                 (self.tr("Identify installed mods"), lambda: self._identify_thunderstore_mods(source="hexium")),
+                (self.tr("Identify installed mods from supported sources"),
+                 self._identify_installed_sources),
             ]),
             ("Wabbajack", self.tr("Wabbajack"), "Wabbajack.png", [
                 (self.tr("Browse Wabbajack modlists…"), self._open_wabbajack_tab),
@@ -3509,14 +3421,18 @@ class MainWindow(QMainWindow, PluginPanelControls):
                 and (getattr(game, "editable", False) or load_dev_mode())):
             actions.append(
                 (self.tr("Edit custom game…"), lambda: self._on_game_action("edit_custom")))
-        defn = getattr(game, "_defn", None) if game is not None else None
-        if (game is not None
-                and getattr(game, "is_custom", False)
-                and isinstance(defn, dict)
-                and defn.get("_repository_source")):
-            actions.append(
-                (self.tr("Force update handler"),
-                 lambda: self._on_game_action("update_handler")))
+        defn = getattr(game, "_defn", None)
+        if getattr(game, "is_custom", False) and isinstance(defn, dict):
+            sources = defn.get("_repository_updates", ())
+            if sources:
+                label = self.tr("Force update handler")
+                updates = [
+                    (" · ".join(part for part in (
+                        source["repository"], source["branch"], source["folder"]) if part),
+                     lambda source_id=source["id"]: self._force_update_handler(source_id))
+                    for source in sources
+                ]
+                actions.append((label, updates[0][1] if len(updates) == 1 else updates))
         open_items = [
             (self.tr("Game folder"),     lambda: self._open_game_dir("game")),
             (self.tr("Prefix folder"),   lambda: self._open_game_dir("prefix")),
@@ -3584,8 +3500,6 @@ class MainWindow(QMainWindow, PluginPanelControls):
             self._open_custom_game_tab()
         elif which == "edit_custom":
             self._open_edit_custom_game_tab()
-        elif which == "update_handler":
-            self._force_update_handler()
         else:
             self._append_log(f"[game] {which} (not wired yet)")
 
@@ -3671,36 +3585,21 @@ class MainWindow(QMainWindow, PluginPanelControls):
         view = CustomGameView(on_done=_done, existing=defn)
         self._tabs.open_tab(view, self.tr("Edit custom game"), key="custom_game")
 
-    def _force_update_handler(self):
-        """Re-download the active game's handler from its configured repository."""
+    def _force_update_handler(self, source_id):
         from gui_qt.runtime.safe_emit import safe_emit
         from Utils.github.sync import force_update_handler
         game = self._gs.game
-        defn = getattr(game, "_defn", None) if game is not None else None
-        if not isinstance(defn, dict):
-            self._append_log("[game] no handler definition to update")
+        if game is None:
             return
-        # Repo handlers are named <game_id>.json, but a local edit re-saves
-        # under the game_id - try the on-disk name first, then the canonical.
-        candidates = []
-        src = defn.get("_source_file", "")
-        if src:
-            candidates.append(Path(src).name)
-        gid_name = f"{game.game_id}.json"
-        if gid_name not in candidates:
-            candidates.append(gid_name)
         name = game.name
         self._notify(self.tr("Updating handler…"), "info")
-        self._append_log(f"[game] force handler update: {name} ({candidates[0]})")
+        self._append_log(f"[game] force handler update: {name} ({source_id})")
         force_update_handler(
-            candidates, game_id=game.game_id,
+            game.game_id, source_id,
             on_done=lambda status: safe_emit(
                 self._handler_force_updated, name, status))
 
     def _on_handler_force_updated(self, name: str, status: str):
-        """Force-update worker finished (UI thread). On a real update, reload
-        the game registry and re-select the game through the normal path so the
-        new definition takes effect everywhere (views, actions, play bar)."""
         if status == "failed":
             self._notify(
                 self.tr("Handler update failed - check your connection."),
@@ -3713,28 +3612,13 @@ class MainWindow(QMainWindow, PluginPanelControls):
         if status == "unchanged":
             self._notify(self.tr("Handler is already up to date."), "info")
             return
-        from Utils.games.registry import _load_games
-        names = _load_games()
-        self._gs.game_names = names
-        real_names = [n for n in names if n != "No games configured"]
-        # A repo rename may have changed the display name; fall back sanely.
-        target = (name if name in real_names
-                  else (real_names[0] if real_names else None))
-        if target is not None:
-            self._refresh_game_selector_entries(current=target)
-            self._gs.set_game(target)
-            # set_game no-ops when the name didn't change (the common case) -
-            # but _load_games() just rebuilt the game object, so its active
-            # profile dir + per-profile path overrides must be re-applied.
-            self._gs._apply_active_profile()
-            self._game_selector.set_current(target)
-            self._refresh_game_actions()
-            self._refresh_profile_actions()
-            self._refresh_play_selector()
-            self._reload_modlist()
-            self._reload_plugins()
         self._append_log(f"[game] handler updated from repository: {name}")
-        self._notify(self.tr("Handler updated."), "success")
+        if status == "repository_updated":
+            self._notify(
+                self.tr("Repository handler updated. Use Game sources to activate it."), "success")
+        else:
+            self._on_handlers_synced()
+            self._notify(self.tr("Handler updated."), "success")
 
     def _start_gh_sync(self):
         """Kick off background sync of custom handlers + Qt plugins from GitHub."""
@@ -3807,11 +3691,10 @@ class MainWindow(QMainWindow, PluginPanelControls):
         session_log = getattr(self, "_log_file", None)
         if session_log is not None:
             keep.add(session_log)
-        try:
-            from Utils.config_paths import get_logs_dir
-            keep.add(get_logs_dir() / f"amethyst-fault-{os.getpid()}.log")
-        except Exception:
-            pass
+        from Utils.diagnostics.stderr import fault_log_path
+        fault_log = fault_log_path()
+        if fault_log is not None:
+            keep.add(fault_log)
 
         def _run():
             try:
@@ -4134,9 +4017,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
                 self._reload_plugins()
         except Exception:
             return
-        # Refresh an open Add-Game tab IN PLACE (don't close+reopen - that
-        # deletes the view while its scan/image threads may still emit).
-        view = self._tabs._keys.get("add_game") if hasattr(self._tabs, "_keys") else None
+        view = self._tabs.content_for_key("add_game")
         for picker in (view, getattr(self, "_onboarding_view", None)):
             if picker is not None and hasattr(picker, "refresh_games"):
                 try:
@@ -4194,15 +4075,16 @@ class MainWindow(QMainWindow, PluginPanelControls):
         selector = getattr(self, "_game_selector", None)
         if selector is not None:
             selector.set_item_icons({})
-        view = (self._tabs._keys.get("add_game")
-                if hasattr(self, "_tabs") and hasattr(self._tabs, "_keys")
-                else None)
+        view = self._tabs.content_for_key("add_game")
         for picker in (view, getattr(self, "_onboarding_view", None)):
             if picker is not None and hasattr(picker, "on_image_downloaded"):
                 picker.on_image_downloaded(game_id)
 
     def _open_add_game_tab(self):
         """Open the Add Game card-grid picker as a (detachable) tab."""
+        if self._tabs.has_key("add_game"):
+            self._tabs.focus_key("add_game")
+            return
         from gui_qt.games.add import AddGameView
         from Utils.games.registry import _load_games, _GAMES
         self._gs.game_names = _load_games()
@@ -4218,145 +4100,59 @@ class MainWindow(QMainWindow, PluginPanelControls):
         self._tabs.open_tab(page, self.tr("Add game"), key="add_game")
         # Pull down any custom-game banner images still missing on disk (e.g.
         # handlers synced on a previous run but their images never fetched).
-        self._download_custom_game_images()
+        QTimer.singleShot(0, page, self._download_custom_game_images)
 
-    @staticmethod
-    def _load_saved_nexus_api() -> dict:
-        """Worker-safe saved-login load; never touches Qt widgets."""
-        from Nexus.session import load_saved_nexus_api
-        return load_saved_nexus_api()
-
-    def _start_nexus_api_init(self):
-        """Restore the optional saved Nexus session without blocking paint."""
-        self._nexus_api_init_deferred = False
-        if (getattr(self, "_nexus_credentials_clearing", False)
-                or getattr(self, "_nexus_api", None) is not None
-                or getattr(self, "_nexus_api_init_running", False)):
-            return
-        self._nexus_api_init_running = True
-        self._nexus_api_reload_pending = False
-        generation = getattr(self, "_nexus_auth_generation", 0)
-        import threading
-
-        def _worker():
-            started = _startup_time.perf_counter()
-            try:
-                result = self._load_saved_nexus_api()
-            except Exception as exc:
-                result = {"api": None, "error": str(exc), "revoked": False}
-            timing = getattr(self, "_startup_timing", None)
-            if timing is not None and timing.active:
-                timing.record(
-                    "Restore optional saved Nexus session",
-                    phase_started=started, lane="Nexus login",
-                    category="services")
-            from gui_qt.runtime.safe_emit import safe_emit
-            result["generation"] = generation
-            safe_emit(self._nexus_api_initialized, result)
-
-        threading.Thread(
-            target=_worker, daemon=True, name="nexus-login-init").start()
-
-    def _apply_nexus_api_result(self, result: dict):
-        result = result or {}
-        if (getattr(self, "_nexus_credentials_clearing", False)
-                or result.get("generation", getattr(self, "_nexus_auth_generation", 0))
-                != getattr(self, "_nexus_auth_generation", 0)):
-            return None
-        error = str((result or {}).get("error") or "")
-        revoked = bool((result or {}).get("revoked"))
-        if error:
-            self._append_log(f"[nexus] api init failed: {error}")
-        if revoked:
-            self._append_log(
-                "[nexus] cleared expired login - please log in again")
-            self._notify(
-                self.tr("Your Nexus session expired - please log in again "
-                        "(Nexus ▸ Login to Nexus)."),
-                "warning",
-            )
-        api = (result or {}).get("api")
-        if api is None:
-            return None
-        # A user-triggered synchronous load may have won the race while the
-        # startup worker was finishing. Keep the already-shared instance.
-        if self._nexus_api is None:
-            self._nexus_api = api
-            self._start_nexus_validation(api)
-        return self._nexus_api
-
-    def _on_nexus_api_initialized(self, result):
-        """UI thread: adopt the saved session built by the startup worker."""
-        result = result or {}
-        self._nexus_api_init_running = False
-        if (result.get("generation", 0) != getattr(self, "_nexus_auth_generation", 0)
-                or getattr(self, "_nexus_api_reload_pending", False)):
-            self._start_nexus_api_init()
-            return
-        self._apply_nexus_api_result(result or {})
-        # A browser may have launched this instance with an nxm:// URL while
-        # the saved-login worker was still restoring credentials. Resume those
-        # links now rather than incorrectly reporting that the user is logged out.
-        pending, self._nxm_install_queue = self._nxm_install_queue, []
-        for url in pending:
-            self._process_nxm_link(url)
+    @property
+    def _nexus_api(self):
+        connection = getattr(self, "_nexus_connection", None)
+        return connection.api if connection is not None else None
 
     def _ensure_nexus_api(self):
-        """Synchronously build the shared API for an explicit user action.
+        return self._nexus_connection.ensure_api()
 
-        Normal startup uses :meth:`_start_nexus_api_init`; this fallback keeps
-        existing callers simple after that short worker has completed.
-        """
-        if getattr(self, "_nexus_credentials_clearing", False):
-            return None
-        if getattr(self, "_nexus_api", None) is not None:
-            return self._nexus_api
-        if getattr(self, "_nexus_api_init_running", False):
-            return None
-        self._nexus_api_init_deferred = False
-        return self._apply_nexus_api_result(self._load_saved_nexus_api())
+    def _on_nexus_api_changed(self, api):
+        if api is self._nexus_api and self._nexus_galleries is not None:
+            self._nexus_galleries.set_api(api)
 
-    def _start_nexus_validation(self, api):
-        """Validate a restored login on a worker and report through Qt."""
-        import threading
-        self._nexus_validation_error = ""
-
-        def _worker():
-            result = {"name": None, "error": "", "api": api}
-            try:
-                user = api.validate()
-                result["name"] = user.name
-                # Record premium status so the collection-install premium gate
-                # has a last-known fallback if its own validate() errors (GH#278).
-                try:
-                    from Utils.ui.config import save_nexus_last_premium
-                    save_nexus_last_premium(
-                        bool(getattr(user, "is_premium", False)))
-                except Exception:
-                    pass
-            except Exception as exc:
-                result["error"] = str(exc)
-            self._nexus_validated.emit(result)
-
-        threading.Thread(
-            target=_worker, daemon=True, name="nexus-validate").start()
-
-    def _on_nexus_validated(self, result):
-        """Worker reported the validated username (or an error)."""
-        if isinstance(result, dict):
-            if "api" in result and result["api"] is not self._nexus_api:
-                return
-            name = result.get("name")
-            error = result.get("error")
-        else:  # compatibility with a queued signal from pre-refactor code
-            name, error = result, ""
-        self._nexus_validation_error = error
-        if error:
-            self._append_log(f"[nexus] validate failed: {error}")
-        if name:
-            self._append_log(f"[nexus] logged in as {name}")
+    def _on_nexus_username_changed(self, name):
         if hasattr(self, "_nexus_footer"):
             self._nexus_footer.set_username(name)
+
+    def _on_nexus_signed_in(self):
+        view = getattr(self, "_onboarding_view", None)
+        if view is not None:
+            try:
+                view.on_logged_in()
+            except Exception:
+                pass
+
+    def _show_reporting_notice(self):
+        from Utils.ui.config import load_reporting_notice_seen, save_crash_reporting
+        from gui_qt.dialogs.confirm import ConfirmOverlay
+        from version import __version__
+
+        release = re.match(r"^(\d+)\.(\d+)\.(\d+)", __version__)
+        if (release is None or tuple(map(int, release.groups())) < (2, 6, 5)
+                or load_reporting_notice_seen()):
+            return
+
+        def choose(enabled):
+            try:
+                save_crash_reporting(bool(enabled))
+            except OSError as exc:
+                self._notify(self.tr("Could not save the reporting preference: {0}").format(exc),
+                             "warning")
+
+        ConfirmOverlay.show_over(
+            self, self.tr("Automatic diagnostic reports"),
+            self.tr("Enable automatic reporting to send crash and critical error reports to Sentry. "
+                    "Selected reports include system information and recent warnings and errors "
+                    "that may contain mod names and paths. "
+                    "Sentry receives your IP address when a report is sent.\n\n"
+                    "Reporting starts after your next restart. You can change this under "
+                    "Settings → General → Diagnostics."),
+            choose, confirm_label=self.tr("Enable reporting"),
+            cancel_label=self.tr("Leave reporting off"), danger=False, card_h=310)
 
     def _open_onboarding_tab(self):
         """Open first-run onboarding as a fullscreen detachable tab (like the
@@ -4374,7 +4170,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
             "configure": self._on_add_game_configure,
         }
         view = OnboardingView(
-            on_login=self._nexus_login_sso,
+            on_login=self._nexus_connection.login,
             on_add_game=self._open_add_game_tab,
             on_done=self._finish_onboarding,
             already_logged_in=self._ensure_nexus_api() is not None,
@@ -5607,11 +5403,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
         # Normal launches defer optional saved-session restoration until after
         # first paint. A browser link cannot wait for that visual milestone:
         # start the worker now and retain the URL until credentials are ready.
-        if getattr(self, "_nexus_api_init_deferred", False):
-            self._start_nexus_api_init()
-        if getattr(self, "_nexus_api_init_running", False):
-            if nxm_url not in self._nxm_install_queue:
-                self._nxm_install_queue.append(nxm_url)
+        if self._nexus_connection.defer_link(nxm_url):
             nxm_log("NXM link waiting for saved Nexus login initialization")
             return
         api = self._ensure_nexus_api()
@@ -5705,7 +5497,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
                 or f"Nexus mod {link.mod_id}"
             )
             safe_emit(self._req_install_prog, dl_key, dl_label, 0, 0)
-            downloader = NexusDownloader(api, download_dir=dest)
+            downloader = NexusDownloader(api, download_dir=dest, report_api_failures=True)
             result = downloader.download_from_nxm(
                 link, dest_dir=dest,
                 known_file_name=archive_name,
@@ -5714,15 +5506,18 @@ class MainWindow(QMainWindow, PluginPanelControls):
                 cancel=cancel)
             result.version_change = version_change
             result.fomod_request = fomod_request
-            safe_emit(self._nxm_download_done,
-                      (result, mod_info, file_info, dl_key, dl_label))
+            try:
+                QTimer.singleShot(0, self, lambda: self._on_nxm_download_done(
+                    result, mod_info, file_info, dl_key, dl_label))
+            except RuntimeError:
+                if isValid(self):
+                    raise
 
         threading.Thread(target=_worker, daemon=True, name="nxm-download").start()
 
-    def _on_nxm_download_done(self, payload):
+    def _on_nxm_download_done(self, result, mod_info, file_info, dl_key, dl_label):
         """UI thread: an NXM download finished. Install it (via the shared
         install pipeline) with a prebuilt meta from the link data."""
-        result, mod_info, file_info, dl_key, dl_label = payload
         fomod_request = getattr(result, "fomod_request", None)
         self._nexus_download_progress(dl_key, "", 0, -1)   # hide this download's card
         if not (result.success and result.file_path):
@@ -5798,11 +5593,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
         except ValueError as exc:
             self._notify(str(exc), "warning")
             return
-        if getattr(self, "_nexus_api_init_deferred", False):
-            self._start_nexus_api_init()
-        if getattr(self, "_nexus_api_init_running", False):
-            if url not in self._nxm_install_queue:
-                self._nxm_install_queue.append(url)
+        if self._nexus_connection.defer_link(url):
             return
         api = self._ensure_nexus_api()
         if api is None:
@@ -5811,7 +5602,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
             return
         token = getattr(self, "_wabbajack_link_token", 0) + 1
         self._wabbajack_link_token = token
-        generation = getattr(self, "_nexus_auth_generation", 0)
+        generation = self._nexus_connection.generation
         self._append_log(f"[wabbajack] resolving Nexus collection {link.slug}, "
                          f"revision {link.revision or 'latest'}")
         signal = self._wabbajack_link_resolved
@@ -5830,7 +5621,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
 
     def _on_wabbajack_link_resolved(self, result, game_name=None):
         if (result["token"] != getattr(self, "_wabbajack_link_token", 0)
-                or result["generation"] != getattr(self, "_nexus_auth_generation", 0)):
+                or result["generation"] != self._nexus_connection.generation):
             return
         if result.get("error"):
             self._notify(result["error"], "warning")
@@ -6018,6 +5809,72 @@ class MainWindow(QMainWindow, PluginPanelControls):
         threading.Thread(target=_worker, daemon=True,
                          name="ts-auto-identify").start()
 
+    def _open_link_source_overlay(self, mod):
+        """Right-click "Link to source…" on one mod."""
+        if self._gs.game is None:
+            return
+        from gui_qt.dialogs.source_link import SourceLinkOverlay
+        SourceLinkOverlay.show_over(
+            self, game=self._gs.game, profile=self._gs.profile_dir(),
+            staging=self._gs.staging_dir(), mod=mod, api=self._nexus_api,
+            on_done=self._on_source_link_done,
+            origin_provider=lambda: (
+                self._gs.game_name, str(self._gs.profile_dir() or "")))
+
+    def _on_source_link_done(self, result):
+        """UI thread: the source-link overlay finished (LinkResult or None)."""
+        if result is None:
+            return
+        if result.message:
+            self._append_log(f"[source_link] {result.message}")
+            self._notify(result.message, "warning")
+        self._refresh_modlist_flags([result.mod], refresh_versions=True)
+
+        if result.missing_thunderstore:
+            # The linked mod is already on disk; only its missing dependencies
+            # are offered, through the same opt-out modal a ror2mm install uses.
+            root = _InstalledRoot(result.name or result.display_name)
+
+            def _decided(chosen):
+                if chosen is None:
+                    return
+                picked = [p for p in chosen if not isinstance(p, _InstalledRoot)]
+                if not picked:
+                    return
+                first = picked[0]
+                # Hexium packages are repository links, never ror2mm ones. Use
+                # the selected dependency's source/community to build the link.
+                from Thunderstore.repositories import make_link
+                source = getattr(first, "source", None) or result.provider
+                if source not in ("thunderstore", "hexium"):
+                    source = "thunderstore"
+                community = (getattr(first, "community", "")
+                             or getattr(result, "community", "") or "")
+                self._start_ror2mm_downloads(
+                    make_link(first.namespace, first.name, first.version,
+                              community, source=source), picked)
+
+            from gui_qt.thunderstore.dependencies import ThunderstoreDepsOverlay
+            ThunderstoreDepsOverlay.show_over(
+                self, root=root, dependencies=result.missing_thunderstore,
+                conflicts=[], on_done=_decided)
+
+        if result.missing_plugin:
+            def _label(item):
+                artifact = item.get("artifact", {}) if isinstance(item, dict) else {}
+                if isinstance(artifact, dict):
+                    return (artifact.get("file_name") or artifact.get("identity")
+                            or str(artifact))
+                return str(artifact)
+
+            for item in result.missing_plugin:
+                self._append_log(
+                    f"[source_link] missing provider dependency: {item}")
+            self._notify(
+                self.tr("This mod's provider dependencies are missing: {0}").format(
+                    ", ".join(_label(item) for item in result.missing_plugin)),
+                "warning")
+
     def _on_thunderstore_auto_identified(self, payload):
         """UI thread: an install was recognised as a Thunderstore package.
 
@@ -6043,7 +5900,6 @@ class MainWindow(QMainWindow, PluginPanelControls):
         # already on disk, so only the dependencies get checkboxes.
         root_label = ", ".join(p for _n, p, _v in done) or self.tr("this mod")
         root = _InstalledRoot(root_label)
-        from Thunderstore.ror2mm_handler import Ror2mmLink
 
         def _decided(chosen):
             if chosen is None:
@@ -6058,10 +5914,17 @@ class MainWindow(QMainWindow, PluginPanelControls):
                 "dependenc" + ("y" if len(picked) == 1 else "ies"))
             # `picked` is non-empty, so the link is only a fallback for the
             # empty case - point it at the first package for a sane log line.
+            # Preserve the selected package's source: a Hexium dependency must
+            # be downloaded through a repository link, not a ror2mm link.
+            from Thunderstore.repositories import make_link
             first = picked[0]
+            source = getattr(first, "source", "thunderstore")
+            if source not in ("thunderstore", "hexium"):
+                source = "thunderstore"
             self._start_ror2mm_downloads(
-                Ror2mmLink(namespace=first.namespace, name=first.name,
-                           version=first.version), picked)
+                make_link(first.namespace, first.name, first.version,
+                          getattr(first, "community", "") or "", source=source),
+                picked)
 
         from gui_qt.thunderstore.dependencies import ThunderstoreDepsOverlay
         ThunderstoreDepsOverlay.show_over(
@@ -6155,6 +6018,73 @@ class MainWindow(QMainWindow, PluginPanelControls):
             _finish(self.tr("Could not identify any of the {0} mod(s) found.")
                     .format(len(results)), "warning")
 
+    def _identify_installed_sources(self):
+        """Best-effort pass that stamps installed mods whose files already carry
+        an identity (Thunderstore/Hexium manifests, BG3 mod.io paks). Nexus and
+        plugin mods are reported as needing a manual link - never guessed.
+        """
+        game = self._gs.game
+        if game is None or not game.is_configured():
+            self._notify(self.tr("No configured game selected."), "warning")
+            return
+        profile = Path(self._gs.profile_dir() or "")
+        staging = self._thunderstore_staging()
+        if staging is None or not staging.is_dir():
+            self._notify(self.tr("No mod staging folder for this profile."), "warning")
+            return
+
+        toast = self._notify(self.tr("Identifying installed mods…"),
+                             "info", sticky=True)
+        origin = (self._gs.game_name, str(self._gs.profile_dir() or ""))
+        import threading
+
+        def _worker():
+            from Utils.mods.source_link import identify_installed_sources
+            from gui_qt.runtime.safe_emit import safe_emit
+            try:
+                rows = identify_installed_sources(
+                    game, profile,
+                    progress=lambda message: self._append_log(f"[source-link] {message}"))
+            except Exception as exc:
+                self._append_log(f"[source-link] identify failed: {exc}")
+                rows = None
+            safe_emit(self._batch_identify_ready, (rows, toast, origin))
+
+        threading.Thread(target=_worker, daemon=True,
+                         name="batch-identify").start()
+
+    def _on_batch_identify_ready(self, payload):
+        """UI thread: the batch identification pass finished."""
+        rows, toast, origin = payload
+
+        def _finish(text, state):
+            if toast is not None:
+                toast.dismiss(text, state=state)
+            else:
+                self._notify(text, state)
+
+        if origin != (self._gs.game_name, str(self._gs.profile_dir() or "")):
+            _finish(self.tr("Game or profile changed. Start identification again."), "warning")
+            return
+        if rows is None:
+            _finish(self.tr("Identifying mods failed - see the log."), "error")
+            return
+
+        matched = [row for row in rows if row.matched]
+        skipped = [row for row in rows if not row.matched]
+        for row in rows:
+            if row.matched:
+                self._append_log(f"[source-link] '{row.mod}' → {row.provider}")
+            else:
+                self._append_log(
+                    f"[source-link] '{row.mod}' skipped "
+                    f"({row.provider or 'unknown'}): {row.reason}")
+        if matched:
+            self._refresh_modlist_flags([row.mod for row in matched], refresh_versions=True)
+        text = self.tr("Identified {0} mod(s); skipped {1}.").format(
+            len(matched), len(skipped))
+        _finish(text, "success" if matched else "info")
+
     def _open_hexium_browser_tab(self):
         game = self._gs.game
         if game is None or not game.is_configured() or not getattr(game, "hexium_community", ""):
@@ -6239,7 +6169,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
         game with a Nexus domain and existing OAuth tokens (login UI deferred)."""
         if self._tabs.has_key("nexus_browser"):
             self._tabs.focus_key("nexus_browser")
-            return
+            return self._tabs.content_for_key("nexus_browser")
         game = self._gs.game
         if game is None or not game.is_configured():
             self._notify(self.tr("No configured game selected."), "warning")
@@ -6257,16 +6187,31 @@ class MainWindow(QMainWindow, PluginPanelControls):
             self._append_log("[nexus] no OAuth tokens - login required")
             return
         from gui_qt.nexus.browser import NexusBrowserView
+        from gui_qt.nexus.media import NexusGalleryLoader
+        if self._nexus_galleries is None:
+            self._nexus_galleries = NexusGalleryLoader(api, self)
         with _perftrace.span("nexus.browser.construct"):
             view = NexusBrowserView(api, domain, game,
                                     install_fn=self._deliver_download,
                                     log_fn=self._append_log,
-                                    progress_fn=self._nexus_download_progress)
+                                    progress_fn=self._nexus_download_progress,
+                                    tabs=self._tabs, gallery_loader=self._nexus_galleries)
         self._nexus_view = view
+        view.mod_lookup_failed.connect(lambda message: self._notify(message, "warning"))
         # Drop the reference when the tab/window is gone so we stop refreshing it.
-        view.destroyed.connect(lambda *_: setattr(self, "_nexus_view", None))
+        def forget_view(*_):
+            if self._nexus_view is view:
+                self._nexus_view = None
+
+        view.destroyed.connect(forget_view)
         with _perftrace.span("nexus.browser.tab_open"):
             self._tabs.open_tab(view, self.tr("Nexus"), key="nexus_browser")
+        return view
+
+    def _open_installed_nexus_mod(self, domain: str, mod_id: int) -> None:
+        view = self._open_nexus_browser_tab()
+        if view is not None:
+            view.open_mod(domain, mod_id)
 
     def _open_wabbajack_tab(self, *, from_collection=False):
         if not from_collection and not self._wabbajack_available():
@@ -6410,6 +6355,8 @@ class MainWindow(QMainWindow, PluginPanelControls):
         game = self._gs.game
         if game is None:
             return False
+        if getattr(game, "supports_local_wabbajack", False):
+            return True
         from Utils.wabbajack.games import bundled_gallery_games, matches_game
         names = getattr(self, "_wabbajack_games", None)
         if names is None:
@@ -7550,6 +7497,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
             from Nexus.nexus_download import NexusDownloader
             from Utils.config_paths import get_download_cache_dir_for_game
             ownership = None
+            install_started = False
             try:
                 if not dl_only:
                     from Utils.collections.installed import begin_collection
@@ -7608,6 +7556,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
                     else:
                         self._col_finished.emit("cancelled", {"profile_dir": str(profile_dir)})
                     return
+                install_started = True
                 run_collection_install(
                     game=game, api=api, downloader=downloader, mods=mods,
                     download_link_path=dl_path, profile_dir=profile_dir,
@@ -7630,6 +7579,12 @@ class MainWindow(QMainWindow, PluginPanelControls):
                            if self._col_r2_import and self._col_r2_import["omitted"] else [])),
                     callbacks=callbacks, control=control)
             except Exception as exc:
+                if install_started and not dl_only and not control.stop.is_set():
+                    from Utils.diagnostics.crash_reports import Failure, built_in_component, report_failure
+                    from Utils.operations import OperationBusy, OperationCancelled
+                    if not isinstance(exc, (OperationBusy, OperationCancelled, InterruptedError)):
+                        report_failure(Failure.COLLECTION_INSTALL,
+                                       component=built_in_component(game, "Games"), error=exc)
                 if ownership is not None:
                     try:
                         ownership.finish("incomplete")
@@ -8323,19 +8278,24 @@ class MainWindow(QMainWindow, PluginPanelControls):
                                  self._notify, self._append_log,
                                  bundle=bundle_zip, on_import=refreshed)
 
-        if getattr(self, "_col_report", None) is not None:
-            self._col_report.required_folders.extend(staged)
-            if not error:
+        report = getattr(self, "_col_report", None)
+        if report is not None:
+            report.required_folders.extend(staged)
+            if error:
+                if not report.has_failures:
+                    from Utils.diagnostics.crash_reports import Failure, built_in_component, report_failure
+
+                    report_failure(Failure.COLLECTION_INSTALL, component=built_in_component(game, "Games"),
+                                   reason="finalization_failed", workflow="collection_install",
+                                   stage="restore_local_bundle")
+                report.failed_stages.append(error)
+            else:
                 from Utils.collections.options import BUNDLE_PENDING
-                self._col_report.failed_stages = [stage for stage in self._col_report.failed_stages
-                                                 if stage != BUNDLE_PENDING]
-        if error and getattr(self, "_col_report", None) is not None:
-            self._col_report.failed_stages.append(error)
+                report.failed_stages = [stage for stage in report.failed_stages if stage != BUNDLE_PENDING]
         self._persist_collection_report(profile_name)
         ownership = getattr(self, "_col_ownership", None)
         if ownership is not None:
             try:
-                report = getattr(self, "_col_report", None)
                 ownership.finish("incomplete" if error or (report and not report.ready) else "complete",
                                  report=report.to_dict() if report else None)
             except Exception as exc:
@@ -8765,153 +8725,6 @@ class MainWindow(QMainWindow, PluginPanelControls):
             self._notify(
                 self.tr("Manifest download failed: {0}").format(first), "warning")
 
-    # ---- Nexus login (header menu ▸ Login to Nexus) ------------------------
-    # Thin wiring over the toolkit-neutral OAuth/NXM backend in src/Nexus/,
-    # mirroring the Tk gui/nexus_settings_dialog.py. The OAuth client fires its
-    # callbacks from a background thread, so they only emit `_oauth_event`
-    # (queued → UI thread) and never touch widgets directly.
-
-    def _nexus_login_sso(self):
-        """Start the browser OAuth flow. Keeps the client on self so the
-        'Paste login code' fallback can complete the same session."""
-        self._nexus_start_sso(copy_link=False)
-
-    def _nexus_copy_login_link(self):
-        """Copy the active OAuth URL, starting a session when necessary."""
-        self._nexus_start_sso(copy_link=True)
-
-    def _nexus_copy_auth_url(self):
-        url = getattr(self, "_nexus_auth_url", "")
-        if not url:
-            return False
-        try:
-            QApplication.clipboard().setText(url)
-        except Exception:
-            self._notify(self.tr("Could not copy the Nexus login link."), "error")
-            return False
-        self._notify(self.tr(
-            "Nexus login link copied. Paste it into your browser."), "info")
-        return True
-
-    def _nexus_start_sso(self, *, copy_link: bool):
-        if getattr(self, "_nexus_credentials_clearing", False):
-            return
-        if (getattr(self, "_nexus_login_starting", False)
-                or self._oauth_client is not None and self._oauth_client.is_running):
-            if copy_link:
-                if not self._nexus_copy_auth_url():
-                    self._nexus_copy_link_pending = True
-                    self._notify(self.tr("Preparing Nexus login link…"), "info")
-                return
-            self._notify(self.tr("A Nexus login is already in progress."), "info")
-            return
-        import threading
-        if not hasattr(self, "_nexus_auth_lock"):
-            self._nexus_auth_lock = threading.Lock()
-        lock = self._nexus_auth_lock
-        self._nexus_auth_url = ""
-        self._nexus_copy_link_pending = copy_link
-        self._nexus_login_starting = True
-        self._nexus_validation_error = ""
-        self._nexus_auth_generation = getattr(self, "_nexus_auth_generation", 0) + 1
-        generation = self._nexus_auth_generation
-        from gui_qt.runtime.safe_emit import safe_emit
-
-        def event(kind, value):
-            safe_emit(self._oauth_event, kind, {"generation": generation, "value": value})
-
-        def worker():
-            try:
-                from Nexus.nexus_oauth import NexusOAuthClient, CLIENT_ID
-                if not CLIENT_ID:
-                    event("error", "Nexus login is unavailable in this build.")
-                    return
-                client = NexusOAuthClient(
-                    on_token=lambda t: event("token", t),
-                    on_error=lambda m: event("error", m),
-                    on_status=lambda m: event("status", m),
-                    on_authorization_url=lambda url: event("authorization_url", url))
-                with lock:
-                    if generation != self._nexus_auth_generation:
-                        return
-                    event("client", client)
-                    client.start()
-                event("started", None)
-            except Exception:
-                event("error", "Could not start Nexus login. Please try again.")
-
-        threading.Thread(target=worker, daemon=True, name="nexus-login-start").start()
-        if copy_link:
-            self._notify(self.tr("Preparing Nexus login link…"), "info")
-        else:
-            self._notify(self.tr("Opening browser to log in to Nexus Mods…"), "info")
-
-    def _nexus_paste_code(self):
-        """Fallback when the localhost redirect was blocked: paste the Base64
-        code from the Nexus 'Having issues?' page into the live login session."""
-        if self._oauth_client is None or not self._oauth_client.is_running:
-            self._notify(self.tr("Start 'Login via SSO' first, then paste the code."),
-                         "warning")
-            return
-        def _pasted(blob):
-            if not blob or not blob.strip():
-                return
-            if self._oauth_client is None or not self._oauth_client.is_running:
-                self._notify(self.tr("The login session has ended - start "
-                             "'Login via SSO' again."), "warning")
-                return
-            ok2, msg = self._oauth_client.submit_manual_code(blob)
-            self._notify(msg, "info" if ok2 else "warning")
-
-        from gui_qt.dialogs.text_input import TextInputOverlay
-        TextInputOverlay.show_over(
-            self, "Paste Nexus login code",
-            "Paste the code from the Nexus 'Having issues?' page:", _pasted,
-            ok_label=self.tr("Submit"))
-
-    def _nexus_clear_credentials(self):
-        """Forget the saved OAuth tokens + legacy API key."""
-        if getattr(self, "_nexus_credentials_clearing", False):
-            return
-        self._nexus_credentials_clearing = True
-        self._nexus_login_starting = False
-        self._nexus_auth_url = ""
-        self._nexus_copy_link_pending = False
-        self._nexus_validation_error = ""
-        self._nexus_auth_generation = getattr(self, "_nexus_auth_generation", 0) + 1
-        generation = self._nexus_auth_generation
-        client, self._oauth_client = self._oauth_client, None
-        self._nexus_api = None
-        if hasattr(self, "_nexus_footer"):
-            self._nexus_footer.set_username(None)
-        import threading
-        from gui_qt.runtime.safe_emit import safe_emit
-        if not hasattr(self, "_nexus_auth_lock"):
-            self._nexus_auth_lock = threading.Lock()
-        lock = self._nexus_auth_lock
-
-        def worker():
-            error = False
-            try:
-                from Nexus.nexus_oauth import clear_oauth_tokens
-                from Nexus.nexus_api import clear_api_key
-                with lock:
-                    if client is not None:
-                        try:
-                            client.cancel()
-                        except Exception:
-                            pass
-                    for clear in (clear_api_key, clear_oauth_tokens):
-                        try:
-                            clear()
-                        except Exception:
-                            error = True
-            except Exception:
-                error = True
-            safe_emit(self._oauth_event, "cleared", {"generation": generation, "value": error})
-
-        threading.Thread(target=worker, daemon=True, name="nexus-credentials-clear").start()
-
     def _nxm_menu_label(self) -> str:
         """Label for the NXM toggle, reflecting the handler's state at build
         time (the menu is built once at startup)."""
@@ -8942,76 +8755,6 @@ class MainWindow(QMainWindow, PluginPanelControls):
     def _nexus_link_forwarding(self):
         from gui_qt.nexus.nxm_routing_overlay import NxmRoutingOverlay
         NxmRoutingOverlay(self)
-
-    def _on_oauth_event(self, kind: str, payload):
-        """OAuth client callbacks marshalled onto the UI thread."""
-        if isinstance(payload, dict) and "generation" in payload:
-            if payload["generation"] != getattr(self, "_nexus_auth_generation", 0):
-                if kind == "client":
-                    import threading
-                    client = payload["value"]
-                    lock = self._nexus_auth_lock
-
-                    def cancel():
-                        with lock:
-                            client.cancel()
-
-                    threading.Thread(target=cancel, daemon=True, name="nexus-login-cancel").start()
-                return
-            payload = payload["value"]
-        if kind == "client":
-            self._oauth_client = payload
-            return
-        if kind == "authorization_url":
-            self._nexus_auth_url = payload
-            if self._nexus_copy_link_pending:
-                self._nexus_copy_link_pending = False
-                self._nexus_copy_auth_url()
-            return
-        if kind == "started":
-            self._nexus_login_starting = False
-            return
-        if kind == "cleared":
-            self._nexus_credentials_clearing = False
-            if payload:
-                self._notify(self.tr("Could not clear Nexus credentials. Please try again."), "error")
-            else:
-                self._notify(self.tr("Nexus credentials cleared."), "warning")
-                self._append_log("[nexus] credentials cleared")
-            return
-        if kind == "status":
-            self._append_log(f"[nexus] {payload}")
-        elif kind == "error":
-            self._nexus_login_starting = False
-            self._oauth_client = None
-            self._nexus_auth_url = ""
-            self._nexus_copy_link_pending = False
-            self._notify(self.tr("Nexus login failed: {0}").format(payload), "error")
-        elif kind == "token":
-            self._nexus_login_starting = False
-            # Tokens are already persisted by the client before this fires.
-            self._oauth_client = None
-            self._nexus_auth_url = ""
-            self._nexus_copy_link_pending = False
-            self._nexus_api = None
-            self._nexus_api_reload_pending = True
-            self._start_nexus_api_init()
-            self._notify(self.tr("Logged in to Nexus Mods."), "info")
-            self._append_log("[nexus] OAuth login complete")
-            # If onboarding is open, update its Nexus page (Skip → Next).
-            ov = getattr(self, "_onboarding_view", None)
-            if ov is not None:
-                try:
-                    ov.on_logged_in()
-                except Exception:
-                    pass
-
-    # ---- Check for updates -------------------------------------------------
-    # Reuses the toolkit-neutral Nexus.nexus_update_checker.check_for_updates,
-    # which writes has_update / missing_requirements back to each mod's meta.ini
-    # (save_results=True). The modlist re-reads those on reload and paints the
-    # update + missing-requirement badges, so the handler just runs the check on
-    # a worker thread and reloads.
 
     def _on_check_updates(self, names=None):
         """Check for mod updates + missing requirements. Runs the Nexus check
@@ -9236,6 +8979,9 @@ class MainWindow(QMainWindow, PluginPanelControls):
         # subset is None for a full check (re-reads all flags) or the checked
         # names for a right-click subset; either way, no filemap rebuild.
         self._refresh_modlist_flags(result.get("subset"))
+        view = getattr(self, "_view_requirements_view", None)
+        if view is not None:
+            view.show_mods(view.current_mods)
         # Offer to Quick Update everything the check just flagged. Nexus only -
         # Quick Update resolves and downloads through the Nexus API, so mod.io
         # updates (BG3) stay manual. Ignored updates never reach this list.
@@ -9762,7 +9508,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
                                           merge_reinstall_metadata)
             from Utils.config_paths import get_download_cache_dir_for_game
             dest = get_download_cache_dir_for_game(getattr(game, "name", "") or "")
-            downloader = NexusDownloader(api, download_dir=dest)
+            downloader = NexusDownloader(api, download_dir=dest, report_api_failures=True)
             dl_items = []          # (mod_name, archive_path, prebuilt_meta)
             failed = []            # (mod_name, reason)
             lock = threading.Lock()
@@ -10324,7 +10070,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
             from Nexus.nexus_meta import build_meta_from_download
             from Utils.config_paths import get_download_cache_dir_for_game
             dest = get_download_cache_dir_for_game(getattr(game, "name", "") or "")
-            downloader = NexusDownloader(api, download_dir=dest)
+            downloader = NexusDownloader(api, download_dir=dest, report_api_failures=True)
             dl_items = []          # (mod_name, archive_path, prebuilt_meta)
             failed = []            # (mod_name, reason)
             lock = threading.Lock()
@@ -11132,8 +10878,8 @@ class MainWindow(QMainWindow, PluginPanelControls):
 
     def _open_view_requirements_tab(self, name):
         """Open the View Requirements panel over the plugins panel (right-click
-        item). Offline - it reads the full requirements list the update checker
-        stores in meta.ini. While open it follows the modlist selection and the
+        item). It reads the full requirements list the update checker stores
+        in meta.ini. While open it follows the modlist selection and the
         modlist tints the related mods purple (requires) / blue (required by)
         instead of the green/red conflict highlights.
 
@@ -11160,6 +10906,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
             on_data_changed=self._apply_requirement_highlights,
             on_focus_changed=self._on_view_requirements_focus_changed,
             on_view_missing=self._view_requirements_open_missing,
+            on_check_updates=self._on_check_updates,
             missing_names_fn=lambda: {
                 name for name, pairs in getattr(
                     self, "_requirement_index", None).missing.items() if pairs
@@ -12113,7 +11860,8 @@ class MainWindow(QMainWindow, PluginPanelControls):
                     if not api.validate().is_premium:
                         self._resumable_download_done.emit(("nxm", item, dl_key, None))
                         return
-                downloader = NexusDownloader(api, download_dir=metadata_path.parent)
+                downloader = NexusDownloader(
+                    api, download_dir=metadata_path.parent, report_api_failures=True)
                 progress = lambda d, t: self._req_install_prog.emit(
                     dl_key, item.file_name, int(d), int(t))
                 if item.requires_nxm and link and link.expires > time.time():
@@ -12407,7 +12155,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
                 dest = get_download_cache_dir_for_game(game_name)
                 size = (f.size_in_bytes or 0) or (f.size_kb * 1024)
                 result = NexusDownloader(
-                    self._nexus_api, download_dir=dest).download_file(
+                    self._nexus_api, download_dir=dest, report_api_failures=True).download_file(
                     game_domain=domain, mod_id=mod_id, file_id=f.file_id,
                     dest_dir=dest, known_file_name=f.file_name,
                     expected_size_bytes=size,
@@ -12698,7 +12446,8 @@ class MainWindow(QMainWindow, PluginPanelControls):
         self._append_log(f"[game] removed unavailable instance: {name}")
         self._notify(self.tr("Removed {0} from Amethyst.").format(name), "success")
 
-    def _open_configure_game_tab(self, game, from_add_game: bool = False):
+    def _open_configure_game_tab(self, game, from_add_game: bool = False, *,
+                                 restore_previous: bool = False):
         """Open the (live) Configure-Game view as a detachable tab.
 
         *from_add_game* is True when reached via the Add-Game picker (a brand-new
@@ -12722,11 +12471,14 @@ class MainWindow(QMainWindow, PluginPanelControls):
                     and getattr(getattr(existing, "_game", None), "name", None)
                     == game.name):
                 self._configure_game_view = existing
-                existing.refresh_for_profile(game, configure_profile)
-                self._tabs.set_tab_title(
-                    "configure_game",
-                    self._configure_tab_title(game, configure_profile))
+                if not restore_previous:
+                    existing.refresh_for_profile(game, configure_profile)
+                    self._tabs.set_tab_title(
+                        "configure_game",
+                        self._configure_tab_title(game, configure_profile))
                 self._tabs.focus_key("configure_game")
+                if restore_previous:
+                    existing._on_restore()
                 return
             # A Configure form's widgets depend on the handler's capabilities;
             # replace it when Configure is requested for another game.
@@ -12821,6 +12573,8 @@ class MainWindow(QMainWindow, PluginPanelControls):
         self._tabs.open_tab(page,
                             self._configure_tab_title(game, configure_profile),
                             key="configure_game")
+        if restore_previous:
+            page._on_restore()
 
     def _configure_tab_title(self, game, profile_name=None) -> str:
         """Tab label for the configure view, including its actual profile scope."""
@@ -13551,9 +13305,12 @@ class MainWindow(QMainWindow, PluginPanelControls):
             self._refresh_exe_settings_actions()
             return
         from Utils.executables.launch import detect_framework_exes, load_custom_exes
+        from Utils.bethesda import nvforever
         self._play_exe_paths = {}
         self._play_auto_exe_names = set()
         items = [game.name]
+        if nvforever.supports_game(game):
+            items.append(nvforever.LABEL)
         # The on-disk pass makes installed loaders available immediately. The
         # cached framework state also exposes an enabled-but-not-yet-deployed
         # loader: pressing Run deploys it before resolving the final path.
@@ -13561,12 +13318,12 @@ class MainWindow(QMainWindow, PluginPanelControls):
         cached = getattr(self, "_framework_states", None)
         states = cached[1] if cached is not None and cached[0] == key else None
         for p in detect_framework_exes(game, states):
-            if p.name not in self._play_exe_paths and p.name != game.name:
+            if p.name not in items:
                 self._play_exe_paths[p.name] = p
                 self._play_auto_exe_names.add(p.name)
                 items.append(p.name)
         for p in load_custom_exes(game):
-            if p.name not in self._play_exe_paths and p.name != game.name:
+            if p.name not in items:
                 self._play_exe_paths[p.name] = p
                 items.append(p.name)
         current = game.name
@@ -13574,7 +13331,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
         if pdir is not None:
             from Utils.profiles.state import read_selected_exe
             saved = read_selected_exe(pdir)
-            if saved in self._play_exe_paths:
+            if saved in items:
                 current = saved
         self._play_exe_selector.set_items(
             items, current=current, item_icons=self._build_exe_icon_map(game))
@@ -13617,7 +13374,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
             self._play_btn.setText(self.tr("■  Stop"))
             return
         game = self._gs.game
-        is_game = game is not None and label == game.name
+        is_game = game is not None and (label == game.name or self._is_nvforever_entry(label))
         self._play_btn.setText(self.tr("▶  Play") if is_game else self.tr("▶  Run"))
 
     def _on_play_exe_selected(self, label):
@@ -13629,6 +13386,11 @@ class MainWindow(QMainWindow, PluginPanelControls):
             write_selected_exe(pdir, None if is_game else label)
         self._update_play_btn_label(label)
         self._sync_play_deploy_suffix(label)
+        self._refresh_exe_settings_actions()
+
+    def _is_nvforever_entry(self, label):
+        from Utils.bethesda import nvforever
+        return label == nvforever.LABEL and nvforever.supports_game(self._gs.game)
 
     def _on_add_custom_exe(self):
         if self._gs.game is None:
@@ -13889,6 +13651,9 @@ class MainWindow(QMainWindow, PluginPanelControls):
         import threading
         from Utils.executables import launch as exe_launch
         label = self._play_exe_selector.current()
+        if self._is_nvforever_entry(label):
+            self._play_nvforever(game)
+            return
         exe_path = self._play_exe_paths.get(label)
         log_executable = exe_path
         from Utils.bethesda import skyrim_together
@@ -13969,6 +13734,8 @@ class MainWindow(QMainWindow, PluginPanelControls):
                 target = exe_launch.launch_shell_script
             else:
                 target = exe_launch.launch_exe_via_proton
+            workflow = ("play_framework" if exe_launch.is_framework_launch_exe(game, exe_path.name)
+                        else "play_executable")
 
             def _launch_exe():
                 # Physical deploys materialise the loader in the game root;
@@ -13998,7 +13765,8 @@ class MainWindow(QMainWindow, PluginPanelControls):
                     with game_process.bind(session), capture(
                             game, log_executable, label=label,
                             log_fn=self._play_log) as log:
-                        with launch_report.report(_failed) as rep:
+                        with launch_report.report(_failed, game=game, workflow=workflow) as rep:
+                            session.attach_launch_report(rep)
                             try:
                                 if together_choice:
                                     target(run_path, game, log_fn=log,
@@ -14007,7 +13775,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
                                     target(run_path, game, log_fn=log)
                             except Exception as exc:
                                 log(f"Run EXE error: {exc!r}")
-                                rep.mark_failed(f"{exc!r}")
+                                rep.mark_failed(f"{exc!r}", step="launch_exception", error=exc)
                             else:
                                 rep.finish()
                                 if rep.spawned:
@@ -14070,12 +13838,13 @@ class MainWindow(QMainWindow, PluginPanelControls):
                 from Utils.executables.logs import capture
                 with game_process.bind(session), capture(
                         game, label=game.name, log_fn=self._play_log) as log:
-                    with launch_report.report(_failed) as rep:
+                    with launch_report.report(_failed, game=game, workflow="play_game") as rep:
+                        session.attach_launch_report(rep)
                         try:
                             exe_launch.launch_game(game, log_fn=log)
                         except Exception as exc:
                             log(f"Play error: {exc!r}")
-                            rep.mark_failed(f"{exc!r}")
+                            rep.mark_failed(f"{exc!r}", step="launch_exception", error=exc)
                         else:
                             rep.finish()
                             if rep.spawned:
@@ -14098,10 +13867,78 @@ class MainWindow(QMainWindow, PluginPanelControls):
         else:
             _launch()
 
+    def _play_nvforever(self, game):
+        import threading
+        from Utils.bethesda import nvforever
+        from Utils.processes import game as game_process
+        from Utils.processes import report as launch_report
+
+        if not nvforever.installed_version(game):
+            self._open_wizard_tool_by_id(nvforever.WIZARD_ID)
+            return
+        profile_dir = self._gs.profile_dir()
+        if profile_dir is None:
+            self._notify(self.tr("Select a New Vegas profile."), "warning")
+            return
+
+        label = nvforever.LABEL
+        self._start_play_toast(self.tr("Preparing {0}…").format(label))
+        session = self._new_play_session(label)
+        session.begin_preparation()
+
+        def failed(detail):
+            session.cancel()
+            self._play_failed(launch_report.actionable(launch_report.strip_marker(detail)), entry=label)
+
+        def run():
+            with game_process.bind(session), launch_report.report(
+                    failed, game=game, workflow="play_nvforever") as report:
+                session.attach_launch_report(report)
+                report.set_route("native")
+                try:
+                    nvforever.launch(game, profile_dir, session, log_fn=self._play_log)
+                except Exception as exc:
+                    self._play_log(f"NVForever: {exc}")
+                    if not session.stopping:
+                        report.mark_failed(str(exc), step="launch_exception", error=exc)
+                finally:
+                    if session.end_preparation():
+                        report.finish()
+                        if report.spawned and not session.finished:
+                            self._play_toast_done.emit(self.tr("{0} started").format(label), "success")
+                    elif session.stopping:
+                        self._play_toast_done.emit("", "info")
+                    session.finish_dispatch()
+
+        threading.Thread(target=run, daemon=True, name="nvforever-play").start()
+
     def _on_play_action(self, which):
         game = self._gs.game
         if game is None:
             self._append_log(f"[play] {which}: no game selected")
+            return
+        label = self._play_exe_selector.current()
+        if self._is_nvforever_entry(label) and which in (
+                "settings", "display", "nvforever_folder", "logs", "steam"):
+            from Utils.bethesda import nvforever
+            if which == "settings":
+                self._open_wizard_tool_by_id(nvforever.WIZARD_ID)
+            elif which == "display":
+                self._open_nvforever_display(game)
+            elif which == "steam":
+                self._open_nvforever_steam_shortcut(game)
+            else:
+                from Utils.environment.xdg import xdg_open
+                profile_dir = self._gs.profile_dir()
+                folder = nvforever.profile_home(profile_dir) if profile_dir else None
+                if folder is not None and which == "logs":
+                    folder /= "logs"
+                if folder is not None and folder.is_dir():
+                    xdg_open(folder, log_fn=self._append_log)
+                elif which == "logs":
+                    self._notify(self.tr("This profile has no NVForever logs yet."), "info")
+                else:
+                    self._notify(self.tr("Launch NVForever to create this profile’s NVForever folder."), "info")
             return
         if which == "folder":
             if not hasattr(game, "get_mod_staging_path"):
@@ -14151,6 +13988,17 @@ class MainWindow(QMainWindow, PluginPanelControls):
             (self.tr("MangoHud controls"), self._open_mangohud_controls),
             (self.tr("Logs"), lambda: self._on_play_action("logs")),
         ]
+        if self._is_nvforever_entry(self._play_exe_selector.current()):
+            actions = [
+                (self.tr("Install or Update NVForever"),
+                 lambda: self._on_play_action("settings"), {"enabled": not running}),
+                (self.tr("NVForever display settings…"),
+                 lambda: self._on_play_action("display"), {"enabled": not running}),
+                (self.tr("Steam launch command…"), lambda: self._on_play_action("steam")),
+                (self.tr("Open NVForever folder"),
+                 lambda: self._on_play_action("nvforever_folder")),
+                (self.tr("Open NVForever logs"), lambda: self._on_play_action("logs")),
+            ]
         actions.append((
             self.tr("Open application folder"),
             lambda: self._on_play_action("folder"),
@@ -14158,6 +14006,46 @@ class MainWindow(QMainWindow, PluginPanelControls):
         ))
         btn.set_actions(actions)
         btn.setEnabled(True)
+
+    def _open_nvforever_steam_shortcut(self, game):
+        from Utils.launchers.handoff import LaunchHandoff, LaunchHandoffField, nvforever_steam_shortcut
+        from gui_qt.launchers.handoff import LaunchHandoffOverlay
+
+        profile = self._gs.profile_dir()
+        if profile is None:
+            self._notify(self.tr("Select a New Vegas profile."), "warning")
+            return
+        try:
+            script = nvforever_steam_shortcut(game, profile.name)
+        except OSError as error:
+            self._notify(self.tr("Could not create the Steam shortcut. {0}").format(error), "error")
+            return
+        handoff = LaunchHandoff(
+            "steam", "Steam",
+            self.tr("In Steam, choose Games → Add a Non-Steam Game to My Library → Browse, "
+                    "then select this script. Leave forced compatibility off."),
+            (LaunchHandoffField(self.tr("Shortcut file"), str(script)),),
+            self.tr("This shortcut always launches the {0} profile with NVForever "
+                    "and picks up its current mods and load order.").format(profile.name),
+        )
+        LaunchHandoffOverlay(self.window(), self.tr("NVForever"), handoff, manual=True)
+
+    def _open_nvforever_display(self, game):
+        from gui_qt.launchers.nvforever_display import NVForeverDisplayOverlay
+        from Utils.bethesda import nvforever
+
+        profile = self._gs.profile_dir()
+        if profile is None:
+            self._notify(self.tr("Select a New Vegas profile."), "warning")
+            return
+        try:
+            display = nvforever.display_state(game, profile)
+        except (OSError, ValueError) as error:
+            self._notify(self.tr("Could not read NVForever display settings. {0}").format(error), "error")
+            return
+        NVForeverDisplayOverlay(self.window(), display["settings"],
+                                lambda settings: nvforever.save_display_settings(
+                                    game, settings, profile_dir=profile, revision=display["revision"]))
 
     def _open_lsfg_controls(self):
         game = self._gs.game
@@ -14244,65 +14132,53 @@ class MainWindow(QMainWindow, PluginPanelControls):
             from gui_qt.launchers.provider_settings import open_game_launcher
             open_game_launcher(self.centralWidget() or self, game, self._append_log)
             return
-        from Utils.executables import launch as exe_launch
+        from Utils.executables.settings import get_settings, set_settings
         from gui_qt.launchers.settings import LauncherSettingsOverlay
-        exe_key = exe_launch.game_exe_key(game)
 
-        toggles = list(getattr(game, "launch_toggles", []) or [])
+        profile = self._gs.profile_dir()
+        if profile is None:
+            return
+        try:
+            snapshot = get_settings(game, profile)
+        except Exception as exc:
+            self._notify(self.tr("Could not read launch settings: {0}").format(exc), "error")
+            return
+        current = snapshot["settings"]
 
         def _done(mode, deploy, args, options, wayland, lsfg, mangohud,
                   toggle_states, capture_logs):
             if mode is None:
                 return
-            exe_launch.save_launch_mode(game, exe_key, mode)
-            exe_launch.save_deploy_before_launch(game, deploy)
-            exe_launch.save_capture_logs(game, capture_logs)
-            exe_launch.save_launch_with_wayland(game, wayland)
-            exe_launch.save_lsfg_settings(game, lsfg)
-            exe_launch.save_mangohud_settings(game, mangohud)
-            # Same keys the direct-launch path reads, so these apply to every
-            # launch we make ourselves (Steam's own options are the fallback).
-            exe_launch.save_exe_args(game, exe_key, args)
-            exe_launch.save_launch_options(game, exe_key, options)
-            for key, enabled in (toggle_states or {}).items():
-                exe_launch.save_launch_toggle(game, key, enabled)
+            if self._gs.game is not game or self._gs.profile_dir() != profile:
+                self._notify(self.tr("The selected game or profile changed. Reopen launch settings."), "warning")
+                return False
+            values = {"mode": mode, "deploy_before_launch": deploy,
+                      "arguments": args, "launch_options": options,
+                      "wayland": wayland, "lsfg": lsfg, "mangohud": mangohud,
+                      "toggles": toggle_states, "capture_logs": capture_logs}
+            changes = {field: value for field, value in values.items()
+                       if field == "arguments" or value != current[field]}
             try:
-                from Utils.launchers.handoff import (
-                    refresh_launch_handoff_script,
-                )
-                refresh_launch_handoff_script(game)
+                set_settings(game, profile, snapshot["revision"], changes, self._append_log)
             except Exception as exc:
-                self._append_log(
-                    f"[play] could not refresh launcher handoff: {exc}")
+                self._notify(self.tr("Could not save launch settings: {0}").format(exc), "error")
+                return False
             self._refresh_exe_settings_actions()
-            extra = "".join(
-                f", {k}={'on' if v else 'off'}"
-                for k, v in (toggle_states or {}).items())
-            self._append_log(f"[play] launch settings saved (via={mode}, "
-                             f"deploy-before-launch={'on' if deploy else 'off'}"
-                             f", wayland={'on' if wayland else 'off'}"
-                             f", lsfg={'on' if lsfg.get('enabled') else 'off'}"
-                             f", mangohud="
-                             f"{'on' if mangohud.get('enabled') else 'off'}"
-                             f"{', args' if args else ''}"
-                             f"{', options' if options else ''}{extra})")
 
         LauncherSettingsOverlay.show_over(
             self.centralWidget() or self,
             game_name=game.name,
-            mode=exe_launch.load_launch_mode(game, exe_key),
-            deploy=exe_launch.load_deploy_before_launch(game),
-            capture_logs=exe_launch.load_capture_logs(game),
-            args=exe_launch.load_exe_args(game, exe_key),
-            options=exe_launch.load_launch_options(game, exe_key),
-            wayland=exe_launch.load_launch_with_wayland(game),
-            lsfg=exe_launch.load_lsfg_settings(game),
-            mangohud=exe_launch.load_mangohud_settings(game),
+            mode=current["mode"],
+            deploy=current["deploy_before_launch"],
+            capture_logs=current["capture_logs"],
+            args=current["arguments"],
+            options=current["launch_options"],
+            wayland=current["wayland"],
+            lsfg=current["lsfg"],
+            mangohud=current["mangohud"],
             on_done=_done,
-            toggles=toggles,
-            toggle_values={
-                t.key: exe_launch.load_launch_toggle(game, t.key, t.default)
-                for t in toggles},
+            toggles=list(getattr(game, "launch_toggles", []) or []),
+            toggle_values=current["toggles"],
         )
 
     def _open_exe_settings_tab(self, exe_path):
@@ -14718,7 +14594,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
             event.ignore()
             self._manager_plugin._finish()
             return
-        if self._bsa_op_running:
+        if self._bsa_op_running or (self._archive_actions is not None and self._archive_actions.busy):
             event.ignore()
             self._notify(self.tr("Wait for the archive operation to finish before closing Amethyst."), "warning")
             return
@@ -14825,12 +14701,12 @@ class MainWindow(QMainWindow, PluginPanelControls):
                                  "finishes.").format(self._tool_busy_label()),
                          "warning")
             return
+        from Utils.deployment.pipeline import missing_restore_paths
+        if missing_restore_paths(game):
+            self._open_configure_game_tab(game, restore_previous=True)
+            return
         if not game.is_configured():
-            from Utils.deployment.pipeline import missing_restore_game_path
-            if missing_restore_game_path(game) is not None:
-                self._open_configure_game_tab(game)
-            else:
-                self._notify(self.tr("No configured game selected."), "warning")
+            self._notify(self.tr("No configured game selected."), "warning")
             return
         # Defer behind a detached-wizard staging job (shared game mutation) - it
         # re-runs once the staged queue drains (_on_wizard_finish_done). Coalesce
@@ -20134,8 +20010,11 @@ class MainWindow(QMainWindow, PluginPanelControls):
         self._modlist_view.on_check_updates = self._on_check_updates
         # Change Version: right-click item + clicking the update flag icon.
         self._modlist_view.on_change_version = self._open_change_version_tab
+        self._modlist_view.on_open_in_nexus_browser = self._open_installed_nexus_mod
         self._modlist_view.on_provider_versions = self._open_provider_versions
         self._modlist_view.on_provider_quick_update = self._open_provider_quick_update
+        # Link to source: right-click item on a single mod.
+        self._modlist_view.on_link_source = self._open_link_source_overlay
         self._modlist_view.on_ignore_updates_changed = self._on_ignore_updates_changed
         self._modlist_view.on_bundle_options = self._open_bundle_tab
         # Thunderstore Actions submenu (its own store, so its own callbacks).
@@ -20746,7 +20625,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
             if game is not None and profile is not None and staging is not None else {}
         model.set_mod_links(links)
 
-    def _refresh_modlist_flags(self, names=None):
+    def _refresh_modlist_flags(self, names=None, *, refresh_versions=False):
         """Re-read the meta/profile-derived flags and push them into the model
         WITHOUT the full modlist reset (keeps selection + scroll). Call after any
         action that changes a flag (endorse, root toggle, note edit). When
@@ -20774,7 +20653,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
                    and not e.is_group_header
                    and (subset is None or e.name in subset)]
         try:
-            (_v, _i, flags, categories, updates, fomod, bain,
+            (versions, _i, flags, categories, updates, fomod, bain,
              missing_reqs, _desc, authors, source_locations,
              nexus_mod_ids, nexus_file_ids, _updated) = read_meta_for_entries(
                 entries, staging, self._ignored_missing_reqs,
@@ -20833,6 +20712,9 @@ class MainWindow(QMainWindow, PluginPanelControls):
         self._modlist_model._resort_if_key("category")
         self._modlist_model.set_nexus_ids(
             self._mod_nexus_mod_ids, self._mod_nexus_file_ids)
+        if refresh_versions and names:
+            for name in names:
+                self._modlist_model.set_version(name, versions.get(name, ""))
         self._modlist_model.set_notes(self._read_mod_notes())
         # This light path just mutated the meta-derived sets (updates / fomod /
         # bain / missing-reqs) in place. An active token search or panel filter
@@ -21221,6 +21103,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
         # After the search/filter passes, so a restored row that is now hidden
         # is skipped rather than left selected-but-invisible.
         self._restore_plugin_selection(keep_sel, keep_current)
+        self._refresh_mod_plugin_highlights()
         self._refresh_plugin_stats()
         self._refresh_framework_banner()
         self._apply_plugins_supported()
@@ -21857,8 +21740,12 @@ class MainWindow(QMainWindow, PluginPanelControls):
             save_plugins,
         )
         from Utils.plugins import enforce_primary_plugin_order
-        new_rows, _moved, matched = apply_modlist_order(
-            rows, mod_names, conflict_data.plugin_owner)
+        try:
+            new_rows, _moved, matched = apply_modlist_order(
+                rows, mod_names, conflict_data.plugin_owner)
+        except Exception as exc:
+            self._notify(self.tr("Failed to sync plugin load order: {0}").format(exc), "error")
+            return
         if not matched:
             self._notify(self.tr("No plugins are owned by mods in the modlist."), "info")
             return
@@ -21917,6 +21804,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
              else self.tr("Synced - {0} plugins moved.").format(moved)),
             "success")
 
+    @reporting_operation("loot_sort")
     def _on_sort_plugins(self, _checked=False, *, refresh=False):
         """Run isolated LOOT work and apply the result on the UI thread."""
         if self._sort_running:
@@ -21929,9 +21817,17 @@ class MainWindow(QMainWindow, PluginPanelControls):
             self._refresh_plugin_panel_tabs()
             return
         from LOOT.loot_sorter import is_available, unavailable_reason
+        mark_reporting_stage("check_library")
         if not is_available():
-            self._notify(self.tr("LOOT library not available - cannot sort."), "warning")
+            game = self._gs.game
             reason = unavailable_reason()
+            if not refresh and game is not None and getattr(game, "loot_sort_enabled", False):
+                from Utils.diagnostics.crash_reports import Failure, built_in_component, report_failure
+                if reason:
+                    record_reporting_warning(f"LOOT library load failed: {reason}")
+                report_failure(Failure.LOOT_SORT, component=built_in_component(game, "Games"),
+                               reason="library_unavailable")
+            self._notify(self.tr("LOOT library not available - cannot sort."), "warning")
             if reason:
                 from Utils.app_log import app_log
                 app_log(reason)
@@ -21978,11 +21874,17 @@ class MainWindow(QMainWindow, PluginPanelControls):
                 or getattr(self, "_deploy_running", False)):
             self._notify(self.tr("Plugin sources are being refreshed. Run LOOT when loading finishes."), "info")
             return
+        mark_reporting_stage("prepare_plugin_sources")
         try:
             plugin_winner_paths = plugin_source_paths(snapshot, game)
             profile_sources = ProfileSources.from_game(snapshot, game)
         except Exception as exc:
             self._notify(self.tr("Could not prepare plugin sources: {0}").format(exc), "error")
+            if not refresh:
+                from Utils.diagnostics.crash_reports import Failure, built_in_component, report_failure
+                record_reporting_warning("LOOT plugin source preparation failed", exc)
+                report_failure(Failure.LOOT_SORT, component=built_in_component(game, "Games"),
+                               reason="plugin_sources")
             return
         # Snapshot what the apply step needs (no model access mid-flight).
         from threading import Event
@@ -22035,15 +21937,24 @@ class MainWindow(QMainWindow, PluginPanelControls):
 
         from gui_qt.runtime.worker import run_in_worker
 
+        @reporting_operation("loot_sort")
         def sort():
-            from LOOT.loot_sorter import sort_plugins
+            from LOOT.loot_sorter import LootCycleError, LootMasterlistError, LootPluginError, sort_plugins
             from Utils.app_log import app_log
             # Route libloot's status lines (and, via run_in_worker's exception
             # handler, cyclic-dependency / sort-failure messages) to the visible
             # log panel - Tk did this with self._log; the Qt port had dropped it
             # to a stdout print(), so users never saw why a sort failed.
-            return sort_plugins(
-                log_fn=lambda m: app_log(f"[loot] {m}"), **kw)
+            try:
+                return sort_plugins(log_fn=reporting_log(lambda m: app_log(f"[loot] {m}")), **kw)
+            except Exception as exc:
+                if (not refresh and not cancel_event.is_set()
+                        and not isinstance(exc, (LootCycleError, LootPluginError))):
+                    from Utils.diagnostics.crash_reports import Failure, built_in_component, report_failure
+                    record_reporting_warning("LOOT sort failed", exc)
+                    report_failure(Failure.LOOT_SORT, component=built_in_component(game, "Games"),
+                                   reason="masterlist" if isinstance(exc, LootMasterlistError) else "sort_worker")
+                raise
 
         run_in_worker(sort, self._sort_plugins_ready, name="loot-sort")
 
@@ -22529,6 +22440,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
 
         from Utils.diagnostics.performance import span
 
+        @reporting_operation("filegraph")
         def worker():
             # Diagnostics below go to BOTH stderr and the GUI log panel
             # (_append_log, thread-safe) so a normal user can see + send them
@@ -22639,6 +22551,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
                         self._filegraph_progress.emit(gen, progress)
 
                 try:
+                    mark_reporting_stage("rescan_and_build_profile_graph" if do_rescan else "build_profile_graph")
                     with span(f"build_conflicts(rescan={do_rescan})"):
                         operation_hint = {"kind": "full", "mods": []}
                         if edit_ctx:
@@ -22655,7 +22568,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
                                     sorted(values) for values in edit_ctx[1]
                                 ]
                         data = self._gs.build_conflicts(
-                            log_fn=_fm_log,
+                            log_fn=reporting_log(_fm_log),
                             rescan_index=do_rescan,
                             operation_hint=operation_hint,
                             timing=timing,
@@ -22672,7 +22585,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
                     if timing is not None:
                         timing.finish(f"conflict build failed: {exc}",
                                       lane="worker")
-                    self._conflicts_failed.emit(gen, exc)
+                    self._conflicts_failed.emit(gen, exc, reporting_snapshot())
                     return
                 if startup_timing is not None:
                     startup_timing.record(
@@ -22774,7 +22687,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
             except RuntimeError:
                 pass
 
-    def _on_conflicts_failed(self, gen: int, error) -> None:
+    def _on_conflicts_failed(self, gen: int, error, diagnostics=None) -> None:
         message = str(error)
         self._append_log(
             f"[filemap] ERROR: profile file graph build {gen} failed: {message}")
@@ -22786,10 +22699,21 @@ class MainWindow(QMainWindow, PluginPanelControls):
         self._startup_wait_for_conflicts = False
         if self._startup_plugins_pending:
             self._reload_plugins(startup_stage="initial")
-        from Utils.filegraph.models import FileGraphRecoveryRequired
-        if isinstance(error, FileGraphRecoveryRequired) \
-                and self._offer_filegraph_recovery():
-            return
+        from Utils.filegraph.models import (
+            FileGraphBusy, FileGraphCancelled, FileGraphRecoveryRequired, FileGraphStale,
+        )
+        from Utils.operations import OperationBusy, OperationCancelled
+        if isinstance(error, FileGraphRecoveryRequired):
+            if self._offer_filegraph_recovery():
+                return
+        elif isinstance(error, Exception) and not isinstance(
+                error, (FileGraphBusy, FileGraphCancelled, FileGraphStale,
+                        OperationBusy, OperationCancelled, InterruptedError)):
+            from Utils.diagnostics.crash_reports import Failure, built_in_component, report_failure
+
+            report_failure(Failure.FILEGRAPH_PROFILE_LOAD,
+                           component=built_in_component(self._gs.game, "Games"), error=error,
+                           workflow="filegraph", stage="build_profile_graph", **(diagnostics or {}))
         self._notify(self.tr(
             "Could not load the profile file graph. See the log for details."),
             "error")
@@ -22989,14 +22913,15 @@ class MainWindow(QMainWindow, PluginPanelControls):
                     self._modlist_view.apply_conflict_map_delta(
                         data.overrides, data.overridden_by,
                         data.bsa_overrides, data.bsa_overridden_by,
-                        changed_conflict_mods)
+                        data.changed_partner_mods)
                 else:
                     self._modlist_view.set_conflict_maps(
                         data.overrides, data.overridden_by,
                         data.bsa_overrides, data.bsa_overridden_by)
             modlist_tab = getattr(self, "_modlist_tab", None)
             if modlist_tab is not None:
-                modlist_tab.refresh_conflicts(changed_conflict_mods if incremental_delta else None)
+                modlist_tab.refresh_conflicts(
+                    data.changed_partner_mods if incremental_delta else None)
             if timing is not None:
                 timing.mark("selection highlight partner maps updated",
                             phase_started=phase_started)
@@ -23006,6 +22931,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
                     resolution_delta.changed_plugin_owners)
             else:
                 self._plugin_view.set_plugin_owner(data.plugin_owner)
+            self._refresh_mod_plugin_highlights()
             self._refresh_plugin_panel_tabs()
             # Rebuild the filter data + repopulate the filter panel's dynamic lists,
             # then reapply whatever filters are currently active.
@@ -23465,9 +23391,13 @@ class MainWindow(QMainWindow, PluginPanelControls):
             view.archive_drop_target = self._modlist_view
             view.on_install = lambda paths: self._install_paths(
                 paths, clear_archives=False)
-            view.on_move = self._on_downloads_move
+            if self._archive_actions is None:
+                from gui_qt.downloads.archive_actions import ArchiveActions
+                self._archive_actions = ArchiveActions(
+                    self, lambda: self._update_plugin_panel_views("_downloads_view", "refresh"))
+            view.on_move = lambda paths: self._archive_actions.move(paths, view=view)
             view.on_toggle_hidden = self._on_downloads_toggle_hidden
-            view.on_remove = self._on_downloads_remove
+            view.on_remove = lambda paths: self._archive_actions.remove(paths, view=view)
             view.on_inspect = self._open_download_archive_tab
             view.on_nexus_page = self._on_downloads_nexus_page
             view.on_cancel_download = self._cancel_download
@@ -23771,6 +23701,10 @@ class MainWindow(QMainWindow, PluginPanelControls):
         self._log_toggle.clicked.connect(self._toggle_log)
         h.addWidget(self._log_toggle)
 
+        report_bug = self._text_button(self.tr("Report Bug"), compact=True)
+        report_bug.clicked.connect(self._open_bug_report)
+        h.addWidget(report_bug)
+
         # These only show when the log is open. The Error/Warning entries are
         # clickable toggles: clicking one filters the log to show ONLY lines of
         # that severity; clicking the active one again clears the filter and
@@ -23872,21 +23806,6 @@ class MainWindow(QMainWindow, PluginPanelControls):
         for w in self._log_closed_widgets:
             w.setVisible(not open_)
         self._apply_support_button_visibility()
-
-    @staticmethod
-    def _classify_log_line(line: str) -> str:
-        """Return the severity of a log line: 'error', 'warning' or ''.
-
-        Free-form backend messages are classified by keyword so error lines can
-        render red and warnings yellow."""
-        low = line.lower()
-        if any(k in low for k in
-               ("error", "failed", "failure", "fatal", "exception",
-                "traceback", "[err]", "could not", "cannot ", "can't")):
-            return "error"
-        if any(k in low for k in ("warn", "[warning]", "deprecat")):
-            return "warning"
-        return ""
 
     def _log_line_html(self, line: str, severity: str, timestamp: str = "") -> str:
         """Escaped, colour-tinted HTML for a single log line.
@@ -24071,7 +23990,7 @@ class MainWindow(QMainWindow, PluginPanelControls):
         if not hasattr(self, "_log_lines"):
             self._log_lines = []
         records = [
-            (line, self._classify_log_line(line), timestamp)
+            (line, classify_log_line(line), timestamp)
             for line, timestamp in batch
         ]
         self._log_lines.extend(records)
@@ -24188,6 +24107,19 @@ class MainWindow(QMainWindow, PluginPanelControls):
             xdg_open(logs_dir, log_fn=self._append_log)
         except Exception as exc:
             self._append_log(f"[log] could not open logs folder: {exc}")
+
+    def _open_bug_report(self):
+        from gui_qt.support.bug_report import BugReportOverlay
+
+        def log_records():
+            self._flush_all_logs()
+            return tuple(getattr(self, "_log_lines", ()))
+
+        def report_sent(report_id):
+            if report_id:
+                self._notify(self.tr("Bug report sent. Reference {0}").format(report_id), "success")
+
+        BugReportOverlay(self.window(), log_records, on_done=report_sent)
 
     def _upload_log(self):
         """Upload the session log to a paste host and hand back a short URL -

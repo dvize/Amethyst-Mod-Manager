@@ -17,8 +17,11 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import deque
 from contextlib import contextmanager
 from typing import Callable, Optional
+
+from Utils.diagnostics.report_logs import MAX_BREADCRUMBS, MAX_LOG_LINES, automatic_warning_lines
 
 # A non-zero exit this soon after spawning means the launch never got off the
 # ground. Later exits are the user quitting (or a mid-session crash), which is
@@ -31,13 +34,27 @@ _local = threading.local()
 class LaunchReport:
     """Outcome of one launch attempt. Fires ``on_fail(detail)`` at most once."""
 
-    def __init__(self, on_fail: Callable[[str], None]):
+    def __init__(self, on_fail: Callable[[str], None], *, game=None, workflow: str = ""):
         self._on_fail = on_fail
         self._lock = threading.Lock()
         self._spawned = False
         self._fired = False
         self._cancelled = False
         self._last_note = ""
+        self._game = game
+        self._workflow = workflow
+        self._route = ""
+        self._handoff_status: int | None = None
+        self._handoff_error: OSError | None = None
+        self._warnings: deque[str] | None = None
+        self._breadcrumbs: deque[dict] = deque(maxlen=MAX_BREADCRUMBS)
+        if game is not None:
+            from Utils.diagnostics.crash_reports import failure_reporting_enabled, reporting_breadcrumb
+            if failure_reporting_enabled():
+                self._warnings = deque(maxlen=MAX_LOG_LINES)
+                entry = reporting_breadcrumb(workflow or "game_launch", "started")
+                if entry is not None:
+                    self._breadcrumbs.append(entry)
 
     @property
     def spawned(self) -> bool:
@@ -46,11 +63,32 @@ class LaunchReport:
     def note(self, message: str) -> None:
         """Remember the newest log line: launch paths that give up do so with a
         log message and a bare ``return``, so the last line is the reason."""
-        if message:
-            self._last_note = str(message).strip()
+        if not message:
+            return
+        text = str(message).strip()
+        with self._lock:
+            self._last_note = text
+            if self._warnings is not None and not self._fired and not self._cancelled:
+                self._warnings.extend(automatic_warning_lines(text.partition("\n")[0]))
 
     def mark_spawned(self) -> None:
         self._spawned = True
+
+    def set_route(self, route: str) -> None:
+        with self._lock:
+            if route != self._route and self._warnings is not None and not self._fired and not self._cancelled:
+                from Utils.diagnostics.crash_reports import reporting_breadcrumb
+                entry = reporting_breadcrumb(self._workflow or "game_launch", route)
+                if entry is not None:
+                    self._breadcrumbs.append(entry)
+            self._route = route
+            self._handoff_status = None
+            self._handoff_error = None
+
+    def note_handoff_failure(self, *, status: int | None = None, error: OSError | None = None) -> None:
+        with self._lock:
+            self._handoff_status = status
+            self._handoff_error = error
 
     def mark_cancelled(self) -> None:
         """Suppress failure reporting after a user intentionally stops it.
@@ -62,12 +100,27 @@ class LaunchReport:
         with self._lock:
             self._cancelled = True
 
-    def mark_failed(self, detail: str = "") -> None:
+    def mark_failed(self, detail: str = "", *, status: int | None = None,
+                    step: str = "", error: BaseException | None = None) -> None:
         with self._lock:
             if self._fired or self._cancelled:
                 return
             self._fired = True
-            cb, note = self._on_fail, self._last_note
+            cb, note, route = self._on_fail, self._last_note, self._route
+            warnings = tuple(self._warnings or ())
+            breadcrumbs = tuple(self._breadcrumbs)
+            early_exit = status is not None
+            if early_exit and self._warnings is not None:
+                warnings += (f"Game process exited with code {status} during launch.",)
+            if step == "launcher_handoff_failed":
+                status, error = self._handoff_status, self._handoff_error
+        if self._game is not None:
+            from Utils.diagnostics.crash_reports import Failure, built_in_component, report_failure
+            report_failure(Failure.GAME_LAUNCH, component=built_in_component(self._game, "Games"),
+                           reason="early_exit" if early_exit else "launch_failed",
+                           status=status, error=error, workflow=self._workflow,
+                           stage=route, step=step or ("process_exit" if early_exit else "start_process"),
+                           warnings=warnings or None, breadcrumbs=breadcrumbs)
         try:
             cb(detail or note)
         except Exception:
@@ -77,7 +130,7 @@ class LaunchReport:
         """Call once the launch call returns: reaching no spawn at all means
         the launch failed, and the last log line says why."""
         if not self._spawned:
-            self.mark_failed()
+            self.mark_failed(step="spawn_not_recorded")
 
 
 def current() -> Optional[LaunchReport]:
@@ -101,10 +154,10 @@ def bind(rep: Optional[LaunchReport]):
 
 
 @contextmanager
-def report(on_fail: Callable[[str], None]):
+def report(on_fail: Callable[[str], None], *, game=None, workflow: str = ""):
     """Open a report for a launch attempt; yields it so the caller can
     ``finish()`` once the (synchronous part of the) launch has returned."""
-    rep = LaunchReport(on_fail)
+    rep = LaunchReport(on_fail, game=game, workflow=workflow)
     with bind(rep):
         yield rep
 
@@ -121,10 +174,16 @@ def mark_spawned() -> None:
         rep.mark_spawned()
 
 
-def mark_failed(detail: str = "") -> None:
+def set_route(route: str) -> None:
     rep = current()
     if rep is not None:
-        rep.mark_failed(detail)
+        rep.set_route(route)
+
+
+def mark_failed(detail: str = "", *, step: str = "", error: BaseException | None = None) -> None:
+    rep = current()
+    if rep is not None:
+        rep.mark_failed(detail, step=step, error=error)
 
 
 # Prefix stamped on a diagnosed failure so the popup can tell "here is the fix"
@@ -189,6 +248,21 @@ def mark_exit(rep: Optional[LaunchReport], started: float, rc: int,
         return
     advice = explain_stderr(stderr_tail)
     if advice:
-        rep.mark_failed(advice)
+        rep.mark_failed(advice, status=rc, step="loader_proton_missing")
         return
-    rep.mark_failed(f"{label} exited immediately with code {rc}.")
+    rep.mark_failed(f"{label} exited immediately with code {rc}.", status=rc)
+
+
+def wizard_failure(owner, runner: str, *, started: float | None = None,
+                   status: int | None = None, error: BaseException | None = None) -> None:
+    if owner is None or (started is not None and (
+            not status or status in (-15, -9, -2, 130, 137, 143)
+            or time.monotonic() - started > EARLY_EXIT_SECONDS)):
+        return
+    from Utils.diagnostics.crash_reports import Failure, built_in_component, report_failure
+    component = built_in_component(owner, "wizards_qt")
+    if component:
+        outcome = "early_exit" if started is not None else "launch_failed"
+        report_failure(Failure.WIZARD_LAUNCH, component=component, reason=f"{runner}_{outcome}",
+                       stage=runner, step="process_exit" if started is not None else "start_process",
+                       status=error.errno if isinstance(error, OSError) else status)

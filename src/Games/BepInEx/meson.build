@@ -2,6 +2,7 @@ py.install_sources(
   '__init__.py',
   '_bepinex_namespacing_selftest.py',
   'bepinex_base.py',
+  'dressmaker.py',
   'dyson_sphere_program.py',
   'hollow_knight_silksong.py',
   'inscryption.py',
@@ -17,5 +18,6 @@ py.install_sources(
   'nivalis_nights.py',
   'graveyard_keeper_2.py',
   'v_rising.py',
+  'cult_of_the_lamb.py',
   subdir: 'Games' / 'BepInEx',
 )

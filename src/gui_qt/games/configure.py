@@ -40,6 +40,7 @@ from Utils.games.installations import (
     discover_prefix,
     heroic_app_names as _heroic_app_names,
     is_native_exe_name as _is_native_exe_name,
+    missing_install_paths,
 )
 
 # Floor for the path fields so they never collapse to a few characters when the
@@ -509,8 +510,7 @@ class ConfigureGameView(QWidget):
         recovery_layout = QHBoxLayout(self._recovery_bar)
         recovery_layout.setContentsMargins(16, 8, 16, 8)
         recovery_message = QLabel(self.tr(
-            "A previous deployment needs restoring before you can change "
-            "locations. You can restore it here before adding the game."),
+            "Restore the previous deployment here before changing locations."),
             self._recovery_bar)
         recovery_message.setWordWrap(True)
         recovery_layout.addWidget(recovery_message, 1)
@@ -762,7 +762,8 @@ class ConfigureGameView(QWidget):
             self._appimage_status = None
             self._appimage_edit = None
             self._appimage_scan_btn = None
-            has_prefix_src = bool(getattr(g, "steam_id", None)
+            has_prefix_src = bool(getattr(g, "mod_data_root", "game") == "prefix"
+                                  or getattr(g, "steam_id", None)
                                   or _heroic_app_names(g)
                                   or _lutris_available(g)
                                   or _faugus_available(g)
@@ -1478,8 +1479,13 @@ class ConfigureGameView(QWidget):
             else:
                 msg, tone = "Found via Steam libraries.", "TEXT_OK"
         else:
-            present = self._exe_present_in(path)
-            if present is False:
+            missing = missing_install_paths(self._game, path)
+            present = self._exe_present_in(path) if not missing else False
+            if missing:
+                msg = self.tr("Required game files or folders are missing: {0}").format(
+                    ", ".join(missing))
+                tone = "TEXT_ERR"
+            elif present is False:
                 names = ", ".join(self._exe_names())
                 msg = self.tr("Executable ({0}) not found in this folder - "
                               "double-check the path.").format(names)
@@ -1619,8 +1625,14 @@ class ConfigureGameView(QWidget):
             self._found_path = path
             self._install_source = None
             self._install_explicit = False
-            present = self._exe_present_in(path)
-            if present is False:
+            missing = missing_install_paths(self._game, path)
+            present = self._exe_present_in(path) if not missing else False
+            if missing:
+                self._game_status.setText(
+                    self.tr("Required game files or folders are missing: {0}").format(
+                        ", ".join(missing)))
+                self._game_status.setStyleSheet(f"color:{self._c('TEXT_ERR')};")
+            elif present is False:
                 names = ", ".join(self._exe_names())
                 self._game_status.setText(
                     self.tr("Executable ({0}) not found in this folder - "
@@ -2088,16 +2100,21 @@ class ConfigureGameView(QWidget):
         self._game_status.setText(self.tr("Scanning all drives…"))
         self._game_status.setStyleSheet(f"color:{self._c('TEXT_WARN')};")
         self._scan_btn.setEnabled(False)
-        threading.Thread(target=self._drive_scan_worker, args=(exe_names,),
+        threading.Thread(target=self._drive_scan_worker, args=(exe_names, g),
                          daemon=True, name="drive-scan").start()
 
-    def _drive_scan_worker(self, exe_names):
+    def _drive_scan_worker(self, exe_names, game):
         from Utils.app_log import app_log
         found = None
         try:
             from Utils.launchers.steam import scan_drives_for_exe
             app_log(f"[Configure Game] Scanning all drives for: {exe_names}")
-            found = scan_drives_for_exe(exe_names)
+            if getattr(game, "install_required_paths", ()):
+                from Utils.games.installations import matching_executables
+                found = scan_drives_for_exe(
+                    exe_names, accept_install=lambda path: bool(matching_executables(game, path)))
+            else:
+                found = scan_drives_for_exe(exe_names)
             app_log(f"[Configure Game] Drive scan result: {found or 'not found'}")
         except Exception as exc:
             import traceback
@@ -2281,6 +2298,8 @@ class ConfigureGameView(QWidget):
         except (InstanceError, OSError, RuntimeError) as exc:
             self._game_status.setText(str(exc))
             self._game_status.setStyleSheet(f"color:{self._c('TEXT_ERR')};")
+            if isinstance(exc, InstanceError) and exc.name == "game_deployed":
+                self._offer_missing_restore()
 
     def _duplicate_instance(self):
         if self._destructive_busy:
@@ -2375,7 +2394,6 @@ class ConfigureGameView(QWidget):
             self._game_status.setText(self.tr("Set the game installation folder first."))
             self._game_status.setStyleSheet(f"color:{self._c('TEXT_ERR')};")
             return
-
         staging_root = self._custom_staging
         if staging_root is None:
             try:
@@ -2403,6 +2421,13 @@ class ConfigureGameView(QWidget):
         ]
         if blocked:
             self._start_flatpak_path_grant(blocked)
+            return
+
+        missing = missing_install_paths(g, self._found_path)
+        if missing:
+            self._game_status.setText(
+                self.tr("Required game files or folders are missing: {0}").format(", ".join(missing)))
+            self._game_status.setStyleSheet(f"color:{self._c('TEXT_ERR')};")
             return
 
         if (self._uses_appimage_path and self._found_appimage
@@ -2450,6 +2475,12 @@ class ConfigureGameView(QWidget):
         proposed._prefix_path = self._found_prefix
         proposed._staging_path = staging_root
         proposed._save_path_override = self._custom_saves
+        if (getattr(g, "mod_data_root", "game") == "prefix"
+                and proposed.get_mod_data_path() is None):
+            self._prefix_status.setText(self.tr(
+                "Select an existing Wine or Proton prefix and a mod path within it."))
+            self._prefix_status.setStyleSheet(f"color:{self._c('TEXT_ERR')};")
+            return
         if runtime_mode is not None:
             proposed._runtime_mode = runtime_mode
         if self._openmw_cfg_edit is not None:
@@ -2939,22 +2970,7 @@ class ConfigureGameView(QWidget):
     def _on_restore(self):
         if self._destructive_busy or not self._game.get_deploy_active():
             return
-        from Utils.deployment.pipeline import missing_restore_game_path
-        missing_path = missing_restore_game_path(self._game)
-        if missing_path is not None:
-            from gui_qt.dialogs.confirm import ConfirmOverlay
-            ConfirmOverlay.show_over(
-                self, self.tr("Restore without the original installation?"),
-                self.tr(
-                    "Amethyst could not find the previous game folder at {0}.\n\n"
-                    "If the drive is temporarily disconnected, reconnect it before "
-                    "restoring. If the installation is gone, continue to recover "
-                    "the previous deployment. Amethyst will restore files at "
-                    "available locations and keep backups for missing locations "
-                    "in staging."
-                ).format(missing_path),
-                lambda ok: self._do_restore(missing_game_path=missing_path) if ok else None,
-                confirm_label=self.tr("Restore"), card_h=330)
+        if self._offer_missing_restore():
             return
         self._confirm(
             self.tr("Restore previous deployment"),
@@ -2965,7 +2981,27 @@ class ConfigureGameView(QWidget):
                 "adding or reconfiguring the game.").format(self._game.name),
             self._do_restore)
 
-    def _do_restore(self, *, missing_game_path=None):
+    def _offer_missing_restore(self) -> bool:
+        from Utils.deployment.pipeline import missing_restore_paths
+        from gui_qt.dialogs.confirm import ConfirmOverlay
+
+        missing_paths = missing_restore_paths(self._game)
+        if not missing_paths:
+            return False
+
+        ConfirmOverlay.show_over(
+            self, self.tr("Restore with missing deployment locations?"),
+            self.tr(
+                "Amethyst could not find these locations from the previous deployment. "
+                "If the drive is disconnected, reconnect it before restoring. "
+                "If the game or prefix moved, continue to restore files at the old "
+                "locations that remain and keep backups for missing locations in staging."
+            ),
+            lambda ok: self._do_restore(missing_paths=missing_paths) if ok else None,
+            confirm_label=self.tr("Restore"), list_items=[str(path) for path in missing_paths])
+        return True
+
+    def _do_restore(self, *, missing_paths=()):
         if self._destructive_busy:
             return
         self._destructive_busy = True
@@ -2990,7 +3026,7 @@ class ConfigureGameView(QWidget):
                 ok = run_restore_pipeline(
                     game, profile, log_fn=log,
                     operation_owner="desktop:configure-restore",
-                    use_recorded_paths=True, missing_game_path=missing_game_path)
+                    use_recorded_paths=True, missing_paths=missing_paths)
                 return ok, "\n".join(messages[-3:]) if not ok else ""
             except Exception as exc:
                 app_log(f"Restore failed: {exc}")
@@ -3034,18 +3070,28 @@ class ConfigureGameView(QWidget):
                                  confirm_label=self.tr("Yes"))
 
     def _on_remove(self):
-        g = self._game
-        msg = self.tr(
-            "Remove the instance configuration for {0}?\n\n"
-            "Deleted: game config + generated caches; the game is restored to "
-            "vanilla.\nKept: your mods, profiles, and overwrite folders.\n\n"
-            "This cannot be undone.").format(g.name)
-        self._confirm(self.tr("Remove Instance - {0}").format(g.name), msg,
-                      self._do_remove)
+        if self._destructive_busy:
+            return
+        from gui_qt.dialogs.confirm import ConfirmOverlay
 
-    def _do_remove(self):
-        """Restore the game to vanilla + drop config/caches on a daemon worker
-        (a big restore + rmtree freezes the UI for many seconds otherwise)."""
+        msg = self.tr(
+            "Remove {0} from Amethyst? The game will be restored and its "
+            "instance configuration removed.\n\n"
+            "The checkbox also deletes staged mods, profiles (including profile "
+            "saves), overwrite files, and installed tools. Downloaded archives "
+            "and deployment recovery backups are kept.\n\n"
+            "This cannot be undone.").format(self._game.name)
+
+        def confirmed(ok):
+            if ok:
+                self._do_remove(delete_data=dialog.checkbox_checked())
+
+        dialog = ConfirmOverlay.show_over(
+            self, self.tr("Remove Instance - {0}").format(self._game.name),
+            msg, confirmed, card_h=300,
+            checkbox_label=self.tr("Also delete mods and instance data"))
+
+    def _do_remove(self, *, delete_data=False):
         if self._destructive_busy:
             return
         self._destructive_busy = True
@@ -3059,7 +3105,7 @@ class ConfigureGameView(QWidget):
             from amethyst_backend.game_instances import remove_instance
             from Utils.app_log import app_log
             try:
-                remove_instance(g, app_log)
+                remove_instance(g, app_log, delete_data=delete_data)
             except Exception as exc:
                 safe_emit(sig.remove_failed, str(exc))
                 return

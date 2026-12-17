@@ -6,8 +6,8 @@ Pages:
   1 - Nexus login    (optional, skippable; Skip becomes Next after login)
   2 - Configure paths + select an installed game
 
-The OAuth flow itself lives in the app (MainWindow._nexus_login_sso /
-_on_oauth_event). This view just fires `on_login()` and reacts to the app
+The Nexus connection controller runs OAuth. This view fires `on_login()`
+and reacts to the app
 calling `on_logged_in()` back on it - no OAuth client is owned here.
 """
 
@@ -16,11 +16,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable, Optional
 
-from PySide6.QtCore import Qt, Signal, QRect
+from PySide6.QtCore import Qt, Signal, QRect, QSignalBlocker
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QLineEdit,
-    QStackedWidget, QFrame, QComboBox, QScrollArea, QSizePolicy, QApplication,
+    QStackedWidget, QFrame, QComboBox, QScrollArea, QSizePolicy, QApplication, QCheckBox,
 )
 
 from gui_qt.appearance.theme import (
@@ -54,7 +54,7 @@ def _logo(name: str, size: int) -> QPixmap | None:
 
 class OnboardingView(QWidget):
     """First-run onboarding. Callbacks (mirroring the Tk panel):
-      * on_login()     - start the browser OAuth flow (app._nexus_login_sso)
+      * on_login()     - start the browser OAuth flow
       * on_add_game()  - open the Add-Game picker (app._open_add_game_tab)
       * on_done()      - dismiss onboarding (app._finish_onboarding)
 
@@ -268,6 +268,16 @@ class OnboardingView(QWidget):
         wiki.setStyleSheet(self._orange_btn_qss())
         wiki.clicked.connect(lambda: open_url(_WIKI_URL))
         v.addWidget(wiki, 0, Qt.AlignCenter)
+        v.addSpacing(12)
+        self._reporting_checkbox = QCheckBox(self.tr("Automatically send diagnostic reports"))
+        self._reporting_checkbox.setChecked(uc.load_crash_reporting_enabled())
+        self._reporting_checkbox.toggled.connect(self._save_reporting_choice)
+        v.addWidget(self._reporting_checkbox, 0, Qt.AlignHCenter)
+        v.addWidget(self._hint(self.tr(
+            "Send crash and critical error reports to Sentry after your next restart. "
+            "Selected reports include system information and recent warnings and errors "
+            "that may contain mod names and paths. "
+            "Sentry receives your IP address when a report is sent.")))
         return outer
 
     def _build_theme_picker(self) -> QWidget:
@@ -618,8 +628,20 @@ class OnboardingView(QWidget):
                 target = 0
             self._show_page(target)
 
+    def _save_reporting_choice(self, enabled: bool) -> None:
+        try:
+            uc.save_crash_reporting(enabled)
+        except OSError as exc:
+            with QSignalBlocker(self._reporting_checkbox):
+                self._reporting_checkbox.setChecked(uc.load_crash_reporting_enabled())
+            from gui_qt.dialogs.confirm import ConfirmOverlay
+            ConfirmOverlay.show_message(
+                self, self.tr("Could not save the reporting preference"), str(exc))
+
     def _on_footer_btn(self):
         if self._page == 0:
+            if not self._reporting_checkbox.isChecked() and not uc.load_reporting_notice_seen():
+                self._save_reporting_choice(False)
             self._show_page(2 if self._already_logged_in else 1)
         elif self._page == 1:
             self._show_page(2)

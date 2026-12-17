@@ -16,6 +16,8 @@ import os
 import re
 import threading
 from dataclasses import dataclass, replace
+from graphlib import CycleError, TopologicalSorter
+from heapq import heapify, heappop, heappush
 from pathlib import Path
 
 from Utils.app_log import app_log
@@ -25,7 +27,7 @@ from Utils.app_log import safe_print as print  # noqa: A004
 from Utils.diagnostics.performance import span
 from Utils.plugins import (
     read_plugins, read_loadorder, write_plugins, write_loadorder, PluginEntry,
-    enforce_primary_plugin_order,
+    enforce_primary_plugin_order, insert_by_loadorder,
 )
 
 # Verbose plugin-panel diagnostics. Set AMM_PLUGIN_DIAG=1 to log every stage of
@@ -70,6 +72,7 @@ _BOS_SP_CACHE: dict = {}
 # Serializes BOS/SP scans: overlapping plugin reloads (e.g. the post-conflicts
 # pass racing an auto-deploy's reload) would otherwise each run the scan.
 _BOS_SP_LOCK = threading.Lock()
+_PLUGIN_FILE_LOCK = threading.Lock()
 
 
 @dataclass
@@ -497,8 +500,11 @@ def load_plugins(game, profile: str,
         _diag(f"load_plugins: no plugins.txt (path={p}) → 0 rows")
         return []
     star = getattr(game, "plugins_use_star_prefix", True)
-    entries = read_plugins(p, star_prefix=star)
-    saved_order = read_loadorder(p.parent / "loadorder.txt")
+    excluded = getattr(game, "plugins_excluded", ())
+    entries = [entry for entry in read_plugins(p, star_prefix=star)
+               if entry.name.lower() not in excluded]
+    saved_order = [name for name in read_loadorder(p.parent / "loadorder.txt")
+                   if name.lower() not in excluded]
     _diag(f"load_plugins: profile={profile!r} plugins.txt={len(entries)} "
           f"loadorder.txt={len(saved_order)} "
           f"active_dir={getattr(game, '_active_profile_dir', None)}")
@@ -521,6 +527,7 @@ def load_plugins(game, profile: str,
     exts = tuple(e.lower() for e in (getattr(game, "plugin_extensions", []) or [])) \
         or (".esp", ".esm", ".esl")
     listed_lower = {e.name.lower() for e in entries}
+    listed_lower.update(excluded)
     # Legacy (non-star) games have no disabled syntax in plugins.txt - a
     # user-disabled plugin is OMITTED from the file and survives only in
     # loadorder.txt (see Utils/plugins/__init__.py). Reconstruct those names as
@@ -633,10 +640,7 @@ def load_plugins(game, profile: str,
     # resolver to have found at least one path before trusting a miss.
     staging = (game.get_effective_mod_staging_path()
                if hasattr(game, "get_effective_mod_staging_path") else None)
-    # The caller passes a snapshot only after its intent transaction is
-    # accepted. An absent snapshot means a newer reconcile is pending, so
-    # recovery/pruning remains read-only and conservative for this reload.
-    filemap_fresh = snapshot is not None
+    # Only prune against a reconciled snapshot with resolved plugin files.
     filemap_ok = snapshot is not None and bool(resolved)
     # SAFETY 2: never prune while the game object points at a DIFFERENT
     # profile than the one being loaded. Background workers (deploy pipeline,
@@ -729,28 +733,21 @@ def load_plugins(game, profile: str,
         if pruned_now:
             ordered = [e for e in ordered if e.name.lower() not in pruned_now]
 
-    # Persist manual orphans into plugins.txt so LOOT sort and deploy pick
-    # them up even if the user never touches the panel. Same SAFETY-2 guard
-    # as the prune: only write when the game object points at the profile
-    # being loaded. Skip any the prune dropped above (shouldn't happen -
-    # orphans resolve via the Data/Data_Core scan - but stay consistent).
-    if orphans and _active_matches and persist_repairs:
-        still = {e.name.lower() for e in ordered}
-        _append_orphans_to_plugins(
-            p, star, [o for o in orphans if o.name.lower() in still])
-
-    # Persist filemap-recovered plugins too (Tk parity: Tk's Data/ orphan scan
-    # fed the same sync that wrote them back to plugins.txt). Without this, a
-    # plugin that lost its plugins.txt entry - e.g. pruned by an earlier
-    # stale-filemap reload - shows in the panel forever but never reaches
-    # plugins.txt, so deploy's prefix plugins.txt omits it and the game never
-    # loads it. filemap_fresh: only trust the recovery when the filemap is at
-    # least as new as plugins.txt (see SAFETY 4).
-    if recovered and _active_matches and filemap_fresh and persist_repairs:
-        still = {e.name.lower() for e in ordered}
-        _append_orphans_to_plugins(
-            p, star, [PluginEntry(name=n, enabled=True) for n in recovered
-                      if n.lower() in still])
+    if _active_matches and persist_repairs:
+        discovered = {entry.name.lower() for entry in orphans}
+        discovered.update(name.lower() for name in recovered)
+        saved_lower = {name.lower() for name in saved_order}
+        candidates = [
+            entry for entry in ordered
+            if (low := entry.name.lower()) in discovered
+            or not saved_order
+            or (low not in saved_lower and low not in vanilla and low in resolved)
+        ]
+        if any(entry.name.lower() not in vanilla for entry in candidates):
+            with _PLUGIN_FILE_LOCK:
+                if cancelled():
+                    return None
+                _persist_discovered_plugins(p, star, candidates, discovered, vanilla)
 
     if cancelled():
         return None
@@ -848,28 +845,34 @@ def _scan_orphan_plugins(game, data_dir: Path | None,
     return orphans
 
 
-def _append_orphans_to_plugins(plugins_path: Path, star: bool,
-                               orphans: list[PluginEntry]) -> None:
-    """Append plugins missing from plugins.txt (manually-installed Data/
-    orphans AND filemap-recovered entries from enabled mods) so they stay
-    listed (and get deployed / LOOT-sorted) without requiring a panel edit.
-    Best-effort and idempotent - names already listed are skipped, failures
-    are swallowed (the plugin just re-surfaces from its scan next reload).
-    Entries with a loadorder.txt position go back to that slot (plugins.txt
-    file order is the engine load order); the rest append at the end."""
+def _persist_discovered_plugins(plugins_path: Path, star: bool,
+                                candidates: list[PluginEntry], discovered: set[str],
+                                vanilla: dict[str, str]) -> None:
     try:
-        from Utils.plugins import insert_by_loadorder
         entries = read_plugins(plugins_path, star_prefix=star)
+        order_path = plugins_path.parent / "loadorder.txt"
+        order = read_loadorder(order_path)
         listed = {e.name.lower() for e in entries}
-        new = [o for o in orphans if o.name.lower() not in listed]
+        positions = {name.lower(): i for i, name in enumerate(order)}
+        new = [entry for entry in candidates
+               if (low := entry.name.lower()) in discovered and low not in listed
+               and (star or low not in positions)]
+        listed.update(entry.name.lower() for entry in new)
+        order_added = [entry for entry in candidates
+                       if (low := entry.name.lower()) not in positions
+                       and (low in listed or (not order and low in vanilla))]
         if new:
-            lo = read_loadorder(plugins_path.parent / "loadorder.txt")
-            lo_pos = {n.lower(): i for i, n in enumerate(lo)}
-            for o in new:
-                insert_by_loadorder(entries, o, lo_pos)
+            positions.update((entry.name.lower(), i)
+                             for i, entry in enumerate(order_added, start=len(order)))
+            for entry in new:
+                insert_by_loadorder(entries, entry, positions)
+            # Legacy games treat an order-only entry as disabled.
             write_plugins(plugins_path, entries, star_prefix=star)
             app_log(f"Plugins: added {len(new)} plugin(s) missing from "
-                    f"plugins.txt: {', '.join(o.name for o in new)}")
+                    f"plugins.txt: {', '.join(entry.name for entry in new)}")
+        if order_added:
+            write_loadorder(order_path, [PluginEntry(name, True) for name in order]
+                            + order_added)
     except Exception:
         pass
 
@@ -1678,33 +1681,74 @@ def apply_loot_sort(rows: list[PluginRow], locked_indices: dict[int, PluginRow],
     return new_rows, moved
 
 
+def _reachable_plugins(start: int, graph: list[set[int]]) -> set[int]:
+    seen = {start}
+    pending = [start]
+    while pending:
+        unseen = graph[pending.pop()] - seen
+        seen.update(unseen)
+        pending.extend(unseen)
+    return seen
+
+
+def _resolve_disabled_master_cycles(rows: list[PluginRow], dependencies: list[set[int]],
+                                    priorities: list[int]) -> None:
+    while True:
+        try:
+            TopologicalSorter(dict(enumerate(dependencies))).prepare()
+            return
+        except CycleError as exc:
+            dependents: list[set[int]] = [set() for _ in rows]
+            for index, masters in enumerate(dependencies):
+                for master in masters:
+                    dependents[master].add(index)
+            start = exc.args[1][0]
+            component = (_reachable_plugins(start, dependencies)
+                         & _reachable_plugins(start, dependents))
+            if any(rows[index].enabled for index in component):
+                names = ", ".join(rows[index].name for index in sorted(component))
+                message = f"Cyclic master dependency: {names}"
+                print(f"[plugins] apply_modlist_order failed: {message}", flush=True)
+                raise ValueError(message) from exc
+
+            # Retain the existing order within each mod for the disabled cycle.
+            cycle = sorted(component, key=lambda index: (priorities[index], index))
+            for index in cycle:
+                dependencies[index].difference_update(component)
+            for master, dependent in zip(cycle, cycle[1:]):
+                dependencies[dependent].add(master)
+
+
 def apply_modlist_order(rows: list[PluginRow], mod_names: list[str],
                         plugin_owner: dict[str, str]
                         ) -> "tuple[list[PluginRow], int, int]":
-    """Order plugins by ascending mod priority, then by filename role."""
+    """Order plugins by mod priority and same-mod master dependencies."""
     positions = {name.lower(): i for i, name in enumerate(mod_names)}
-    patch_patterns = (
-        r"(?:hot|bug)[ ._-]?fix", r"\bfix\b", "patch", "add[ ._-]?on",
-        "expansion", "expanded", "extension", "ext", "remastered",
-    )
+    mod_positions = [positions.get((plugin_owner.get(row.name.lower()) or "").lower(), -1)
+                     for row in rows]
+    matched = sum(position >= 0 for position in mod_positions)
+    priorities = [-2 if row.vanilla else position for row, position in zip(rows, mod_positions)]
+    by_name = {row.name.lower(): index for index, row in enumerate(rows)}
+    dependencies = [{by_name[master] for master in row.masters or () if master in by_name}
+                    for row in rows]
+    _resolve_disabled_master_cycles(rows, dependencies, priorities)
 
-    def sort_key(item):
-        index, row = item
-        owner = plugin_owner.get(row.name.lower())
-        if row.vanilla:
-            return (-2, (), index, "")
-        mod_pos = positions.get(owner.lower()) if owner else None
-        name = row.name.lower()
-        role = tuple(bool(re.search(pattern, name))
-                     for pattern in patch_patterns)
-        return (-1 if mod_pos is None else mod_pos, role, len(name), name)
+    sorter = TopologicalSorter({
+        index: [master for master in masters
+                if priorities[index] != -2 and priorities[master] == priorities[index]]
+        for index, masters in enumerate(dependencies)
+    })
+    sorter.prepare()
+    ready = [(priorities[index], index) for index in sorter.get_ready()]
+    heapify(ready)
+    ordered = []
+    while ready:
+        _, index = heappop(ready)
+        ordered.append(rows[index])
+        sorter.done(index)
+        for dependent in sorter.get_ready():
+            heappush(ready, (priorities[dependent], dependent))
 
-    matched = 0
-    for row in rows:
-        owner = plugin_owner.get(row.name.lower())
-        if owner and owner.lower() in positions:
-            matched += 1
-    ordered = [row for _, row in sorted(enumerate(rows), key=sort_key)]
     moved = sum(a.name.lower() != b.name.lower()
                 for a, b in zip(rows, ordered))
     return ordered, moved, matched
@@ -1732,9 +1776,10 @@ def save_plugins(game, profile: str, rows: list[PluginRow], *,
     # (nativePlugins filter) and libloadorder/LOOT all exclude it the same way.
     mod_entries = [PluginEntry(r.name, r.enabled) for r in rows
                    if include_vanilla or not r.vanilla]
-    write_plugins(p, mod_entries, star_prefix=star)
     full = [PluginEntry(r.name, True) for r in rows]
-    write_loadorder(p.parent / "loadorder.txt", full)
+    with _PLUGIN_FILE_LOCK:
+        write_plugins(p, mod_entries, star_prefix=star)
+        write_loadorder(p.parent / "loadorder.txt", full)
     # Timestamp-ordered games (Oblivion/FO3/FNV) need deployed mtimes re-stamped.
     if (stamp_load_order and game is not None
             and hasattr(game, "stamp_plugin_load_order")):
